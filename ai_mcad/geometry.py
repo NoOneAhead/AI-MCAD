@@ -167,7 +167,7 @@ def plan_flush_bezel_groups(
     outer_bounds: dict[str, float],
     inner_bounds: dict[str, float],
     *,
-    trigger_recess_mm: float = 1.0,
+    trigger_recess_mm: float = 1.2,
     target_recess_mm: float = 0.6,
     min_wall_keep_mm: float = 1.2,
     side_margin_mm: float = 1.8,

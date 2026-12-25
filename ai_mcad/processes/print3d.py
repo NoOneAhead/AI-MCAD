@@ -206,7 +206,11 @@ def build_print3d_enclosure(
     split_z = float(enc["split_z_mm"])
     r_out = float(enc.get("outer_corner_radius_mm", 3.0))
     r_in = float(enc.get("inner_corner_radius_mm", 1.5))
-    lip_h = float(enc.get("interlock_lip_height_mm", 1.2))
+    lip_h = float(enc.get("interlock_lip_height_mm", 0.0))
+    seam_style = str(enc.get("seam_style", "internal_flush" if lip_h <= 0.0 else "interlocking"))
+    use_flush_seam = seam_style == "internal_flush" or lip_h <= 0.0
+    lip_h_eff = 0.0 if use_flush_seam else lip_h
+    seam_gap = 0.15
     lip_gap = float(enc.get("interlock_radial_gap_mm", 0.2))
 
     # Inner cavity & outer box coordinates
@@ -221,19 +225,24 @@ def build_print3d_enclosure(
     out_z1 = in_z1 + roof_t
 
     # --- 1. BOTTOM SHELL (prints bottom-down: build_up = +Z) ---
-    # Outer lip rises from split_z to split_z + lip_h (outer half of wall >= min_wall)
-    lip_step = max(1.25, (wall - lip_gap) / 2.0)
-    lip_in_x0, lip_in_x1 = out_x0 + lip_step, out_x1 - lip_step
-    lip_in_y0, lip_in_y1 = out_y0 + lip_step, out_y1 - lip_step
-    r_lip = max(1.0, r_out - lip_step)  # concentric corner radius keeps uniform lip_step thickness
+    if use_flush_seam:
+        # Flush smooth exterior wall rising vertically from out_z0 to split_z (zero outer lip/step).
+        bot_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, out_z0, split_z, r_out)
+        bot_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, in_z0, split_z + 1.0, r_in)
+        bot_solid = bot_outer.cut(bot_cavity)
+    else:
+        # Legacy interlocking lip rising from split_z to split_z + lip_h_eff
+        lip_step = max(1.25, (wall - lip_gap) / 2.0)
+        lip_in_x0, lip_in_x1 = out_x0 + lip_step, out_x1 - lip_step
+        lip_in_y0, lip_in_y1 = out_y0 + lip_step, out_y1 - lip_step
+        r_lip = max(1.0, r_out - lip_step)  # concentric corner radius keeps uniform lip_step thickness
 
-    bot_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, out_z0, split_z + lip_h, r_out)
-    bot_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, in_z0, split_z + lip_h + 1.0, r_in)
-    # Cut inner lip pocket on bottom shell from split_z up to split_z + lip_h + 1
-    bot_lip_pocket = make_rounded_box(
-        lip_in_x0, lip_in_x1, lip_in_y0, lip_in_y1, split_z, split_z + lip_h + 1.0, r_lip
-    )
-    bot_solid = bot_outer.cut(bot_cavity).cut(bot_lip_pocket)
+        bot_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, out_z0, split_z + lip_h_eff, r_out)
+        bot_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, in_z0, split_z + lip_h_eff + 1.0, r_in)
+        bot_lip_pocket = make_rounded_box(
+            lip_in_x0, lip_in_x1, lip_in_y0, lip_in_y1, split_z, split_z + lip_h_eff + 1.0, r_lip
+        )
+        bot_solid = bot_outer.cut(bot_cavity).cut(bot_lip_pocket)
 
     # Mounting standoffs with blind heat-set insert bores on bottom shell
     mnt = ir.get("mounting", {})
@@ -251,28 +260,33 @@ def build_print3d_enclosure(
         bot_solid = bot_solid.cut(bore)
 
     # --- 2. TOP SHELL (prints inverted top-face-down: build_up = -Z) ---
-    # Top shell wall runs from split_z up to out_z1, stepped inward at split_z..split_z+lip_h+0.15
-    top_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, split_z + lip_h + 0.15, out_z1, r_out)
-    # Inner skirt descends from split_z + lip_h + 0.15 down to split_z + 0.15 (leaving 0.15 mm Z seam clearance)
-    skirt_out_x0, skirt_out_x1 = lip_in_x0 + lip_gap, lip_in_x1 - lip_gap
-    skirt_out_y0, skirt_out_y1 = lip_in_y0 + lip_gap, lip_in_y1 - lip_gap
-    top_skirt = make_rounded_box(
-        skirt_out_x0, skirt_out_x1, skirt_out_y0, skirt_out_y1, split_z + 0.15, out_z1 - roof_t + 0.5, max(1.0, r_lip - lip_gap)
-    )
-    # 45° chamfer transition on the top shell outer step so inverted printing has strictly <= 45° slope
-    # around all four walls AND rounded corners (0.000 mm² overhang).
-    step_w = lip_step + lip_gap
-    z_step_lo = split_z + lip_h + 0.15
-    top_outer_chamfered = (
-        cq.Workplane(obj=make_rounded_box(out_x0, out_x1, out_y0, out_y1, z_step_lo, out_z1, r_out))
-        .faces("<Z")
-        .edges()
-        .chamfer(step_w - 0.02)
-        .solids()
-        .val()
-    )
-    top_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, split_z - 1.0, in_z1, r_in)
-    top_solid = top_outer_chamfered.fuse(top_skirt).cut(top_cavity)
+    if use_flush_seam:
+        # Flush smooth exterior wall descending vertically from out_z1 to split_z + seam_gap;
+        # four coaxial M2.5 corner pillars lock alignment with zero exposed chamfer groove.
+        step_w = 0.0
+        z_step_lo = split_z + seam_gap
+        top_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, z_step_lo, out_z1, r_out)
+        top_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, split_z - 1.0, in_z1, r_in)
+        top_solid = top_outer.cut(top_cavity)
+    else:
+        # Legacy interlocking skirt stepped inward with 45° chamfer transition
+        skirt_out_x0, skirt_out_x1 = lip_in_x0 + lip_gap, lip_in_x1 - lip_gap
+        skirt_out_y0, skirt_out_y1 = lip_in_y0 + lip_gap, lip_in_y1 - lip_gap
+        top_skirt = make_rounded_box(
+            skirt_out_x0, skirt_out_x1, skirt_out_y0, skirt_out_y1, split_z + seam_gap, out_z1 - roof_t + 0.5, max(1.0, r_lip - lip_gap)
+        )
+        step_w = lip_step + lip_gap
+        z_step_lo = split_z + lip_h_eff + seam_gap
+        top_outer_chamfered = (
+            cq.Workplane(obj=make_rounded_box(out_x0, out_x1, out_y0, out_y1, z_step_lo, out_z1, r_out))
+            .faces("<Z")
+            .edges()
+            .chamfer(step_w - 0.02)
+            .solids()
+            .val()
+        )
+        top_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, split_z - 1.0, in_z1, r_in)
+        top_solid = top_outer_chamfered.fuse(top_skirt).cut(top_cavity)
 
     # Top clamping bosses with 45° countersunk screw holes
     top_boss_r = float(mnt.get("top_boss_od_mm", 5.8)) / 2.0
@@ -329,7 +343,7 @@ def build_print3d_enclosure(
             # Open bay in bottom shell West wall so the descending cantilever beam clears bottom shell completely
             bay_y0 = cy - bw_btn / 2.0 - slot_g
             bay_y1 = cy + bw_btn / 2.0 + slot_g
-            bot_bay = make_box(out_x0 - 2.0, in_x0 + 1.0, bay_y0, bay_y1, btn_z_lo - 0.5, split_z + lip_h + 2.0)
+            bot_bay = make_box(out_x0 - 2.0, in_x0 + 1.0, bay_y0, bay_y1, btn_z_lo - 0.5, split_z + lip_h_eff + 2.0)
             bot_solid = bot_solid.cut(bot_bay)
 
             # Extend top shell cantilever finger straight down from z_step_lo to btn_z_lo
@@ -370,7 +384,7 @@ def build_print3d_enclosure(
             y0, y1 = bb["ymin"] - clr, bb["ymax"] + clr
             z0, z1 = max(in_z0 + 1.3, bb["zmin"] - 0.4), min(in_z1 - 0.2, bb["zmax"] + clr)
             # Cut cleanly through east wall spanning split_z; only notch top_shell when port top exceeds seam skirt.
-            cut_bot = make_box(in_x1 - 1.0, out_x1 + 2.0, y0, y1, z0, split_z + lip_h + 2.0)
+            cut_bot = make_box(in_x1 - 1.0, out_x1 + 2.0, y0, y1, z0, split_z + lip_h_eff + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
             cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
             if cut_top_applied:
@@ -383,7 +397,7 @@ def build_print3d_enclosure(
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             z0 = max(in_z0 + 1.3, bb["zmin"] - 0.4)
             z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
-            cut_bot = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, z0, split_z + lip_h + 2.0)
+            cut_bot = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, z0, split_z + lip_h_eff + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
             # Keep top_shell inner skirt solid down to split_z + 0.15 for low ports; outer bezel pocket handles plug boot clearance.
             cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
@@ -397,7 +411,7 @@ def build_print3d_enclosure(
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             z0 = max(in_z0 + 1.3, bb["zmin"] - 0.4)
             z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
-            cut_bot = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, z0, split_z + lip_h + 2.0)
+            cut_bot = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, z0, split_z + lip_h_eff + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
             cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
             if cut_top_applied:
@@ -418,7 +432,7 @@ def build_print3d_enclosure(
                 # Small LED viewport open up to split_z
                 z0 = max(bt - 0.25, bb["zmin"] - 0.25)
                 z1 = max(split_z + 0.2, bb["zmax"] + 1.2)
-                cut_bot = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, z0, split_z + lip_h + 2.0)
+                cut_bot = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, z0, split_z + lip_h_eff + 2.0)
                 bot_solid = bot_solid.cut(cut_bot)
                 cut_top = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, split_z - 1.0, z1)
                 top_solid = top_solid.cut(cut_top)
@@ -427,7 +441,7 @@ def build_print3d_enclosure(
                 # only notch top_shell when tight ceiling exceeds the seam skirt.
                 z0 = max(bt - 0.15, bb["zmin"] - 0.15)
                 z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
-                cut_bot = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, z0, split_z + lip_h + 2.0)
+                cut_bot = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, z0, split_z + lip_h_eff + 2.0)
                 bot_solid = bot_solid.cut(cut_bot)
                 cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
                 if cut_top_applied:
@@ -494,7 +508,7 @@ def build_print3d_enclosure(
         ir,
         outer_bounds,
         inner_bounds,
-        trigger_recess_mm=1.0,
+        trigger_recess_mm=1.2,
         target_recess_mm=0.6,
         min_wall_keep_mm=min_wall_req + 0.1,
         side_margin_mm=1.8,
@@ -529,7 +543,7 @@ def build_print3d_enclosure(
             z_open_top = max(z_step_lo + step_w + 0.15, gz1 + 1.85)
             z_p_hi = min(in_z1 - 0.5, z_open_top + 1.5)
             pocket_bot = _make_print3d_bezel_pocket(
-                direction, outer_coord, panel_coord, s0, s1, z_p_lo, split_z + lip_h + 2.0, chamfer_top=False
+                direction, outer_coord, panel_coord, s0, s1, z_p_lo, split_z + lip_h_eff + 2.0, chamfer_top=False
             )
             bot_solid = bot_solid.cut(pocket_bot)
             if z_p_hi > split_z:

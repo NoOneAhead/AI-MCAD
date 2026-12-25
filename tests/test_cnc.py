@@ -15,6 +15,7 @@ def test_rpi5_cnc_positive_e2e(rpi5_contract, tmp_path):
     res = build_cnc_enclosure(rpi5_contract, ir, tmp_path)
 
     assert res["dfm"]["passed"] is True
+    assert len(res["metrics"]["flush_bezel_pockets"]) == 0
     for part_name in ("cnc_top_armor", "cnc_bottom_base"):
         prep = res["dfm"]["parts"][part_name]
         assert prep["passed"] is True

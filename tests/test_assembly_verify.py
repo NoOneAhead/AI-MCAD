@@ -158,11 +158,13 @@ def test_assembly_verifier_catches_deeply_recessed_port_negative(rpi5_contract):
     enc_xmax = res["metrics"]["bottom_bbox_mm"]["xmax"]
     split_z = float(ir["enclosure"]["split_z_mm"])
     lip_h = float(ir["enclosure"].get("interlock_lip_height_mm", 1.2))
-    # Thicken the outer East wall around J_ETH by +2.4 mm while keeping its cutout clear:
-    # 0 PCB collision, 0 self collision, 0 corridor blockage, yet J_ETH sits > 3.0 mm deep (> 1.2 mm gate!).
-    pad_bot = make_box(enc_xmax - 0.1, enc_xmax + 2.4, bb["ymin"] - 3.0, bb["ymax"] + 3.0, 0.2, split_z - 0.1)
-    pad_top = make_box(enc_xmax - 0.1, enc_xmax + 2.4, bb["ymin"] - 3.0, bb["ymax"] + 3.0, split_z + lip_h + 0.2, bb["zmax"] + 3.0)
-    eth_hole = make_box(enc_xmax - 0.5, enc_xmax + 3.0, bb["ymin"] - 0.65, bb["ymax"] + 0.65, bb["zmin"] - 0.4, bb["zmax"] + 0.65)
+    # Thicken the outer East wall around J_ETH by +3.0 mm (clearing adjacent J_USB3) while keeping its cutout clear:
+    # 0 PCB collision, 0 self collision, 0 corridor blockage, yet J_ETH sits > 2.5 mm deep (> 1.2 mm gate!).
+    pad_y0 = bb["ymin"] - 3.0
+    pad_y1 = bb["ymax"] + 2.4
+    pad_bot = make_box(enc_xmax - 0.1, enc_xmax + 3.0, pad_y0, pad_y1, 0.2, split_z - 0.1)
+    pad_top = make_box(enc_xmax - 0.1, enc_xmax + 3.0, pad_y0, pad_y1, split_z + lip_h + 0.2, bb["zmax"] + 3.0)
+    eth_hole = make_box(enc_xmax - 0.5, enc_xmax + 3.6, bb["ymin"] - 0.65, bb["ymax"] + 0.65, bb["zmin"] - 0.4, bb["zmax"] + 0.65)
     bad_solids = {
         "bottom_shell": res["solids"]["bottom_shell"].fuse(pad_bot).cut(eth_hole),
         "top_shell": res["solids"]["top_shell"].fuse(pad_top).cut(eth_hole),

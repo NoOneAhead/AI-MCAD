@@ -239,7 +239,14 @@ def build_cnc_enclosure(
     r_out = float(enc.get("outer_corner_radius_mm", 3.5))
     r_in = float(enc.get("inner_corner_radius_mm", 2.0))
 
-    min_r = max(1.55, float((ir.get("dfm_policy") or {}).get("min_internal_corner_radius_mm", 1.5)) + 0.1)
+    policy_min_r = float((ir.get("dfm_policy") or {}).get("min_internal_corner_radius_mm", 1.5))
+    min_r = max(1.55, policy_min_r + 0.1)
+    # Keep rounded cavity corners clear of sharp 90° PCB corners:
+    # r * (1 - 1/sqrt(2)) <= xy_clr  =>  r <= xy_clr / (1 - 1/sqrt(2)).
+    max_corner_safe_r = xy_clr / (1.0 - 2.0 ** -0.5) - 0.01
+    cavity_r_in = max(r_in, min_r)
+    if max_corner_safe_r >= policy_min_r and cavity_r_in > max_corner_safe_r:
+        cavity_r_in = round(max_corner_safe_r, 3)
 
     in_x0, in_x1 = -xy_clr, bw + xy_clr
     in_y0, in_y1 = -xy_clr, bh + xy_clr
@@ -258,7 +265,7 @@ def build_cnc_enclosure(
     # --- 1. UPPER CNC THERMAL ARMOR (6061-T6) ---
     # Solid outer billet from split_z up to fin_base_z, milled from -Z with rounded cavity R >= 2.0 mm
     top_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, split_z, fin_base_z, r_out)
-    top_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, split_z - 1.0, in_z1, max(r_in, min_r))
+    top_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, split_z - 1.0, in_z1, cavity_r_in)
     top_solid = top_outer.cut(top_cavity)
 
     # Integrate exterior heatsink fins on top face (z = fin_base_z .. out_z1)
@@ -546,7 +553,7 @@ def build_cnc_enclosure(
     # Milled from +Z setup: outer perimeter rim rises from out_z0 (-5.5) up to bot_rim_z (1.25),
     # giving >= 0.40 mm clearance under all top-side connectors while enclosing PCB bottom cleanly!
     bot_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, out_z0, bot_rim_z, r_out)
-    bot_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, in_z0, bot_rim_z + 1.0, max(r_in, min_r))
+    bot_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, in_z0, bot_rim_z + 1.0, cavity_r_in)
     bot_solid = bot_outer.cut(bot_cavity)
 
     # 4x integral CNC mounting standoffs (clean cylindrical pillars rising from floor to -seat_gap)
@@ -595,7 +602,7 @@ def build_cnc_enclosure(
         ir,
         {"east": out_x1, "west": out_x0, "south": out_y0, "north": out_y1},
         {"east": in_x1, "west": in_x0, "south": in_y0, "north": in_y1},
-        trigger_recess_mm=1.0,
+        trigger_recess_mm=1.2,
         target_recess_mm=0.6,
         min_wall_keep_mm=min_wall_req + 0.02,
         side_margin_mm=1.8,
@@ -681,8 +688,9 @@ def build_cnc_enclosure(
             f"{t['target_id']} BOSS Z={t['boss_bottom_z_mm']:.2f} (PAD GAP {t['designed_pad_gap_mm']:.2f})"
             for t in thermal_records
         )
+        drawing_min_r = min(min_r, cavity_r_in)
         top_callouts = [
-            f"ALL INTERNAL CORNERS R >= {min_r:.1f} mm",
+            f"ALL INTERNAL CORNERS R >= {drawing_min_r:.2f} mm",
             thermal_note or "PASSIVE THERMAL ARMOR",
             "RF WINDOW OPEN ABOVE " + ",".join(r["target_id"] for r in rf_records) if rf_records else "",
         ]
@@ -700,7 +708,7 @@ def build_cnc_enclosure(
             out / "cnc_bottom_base_drawing.svg",
             title=f"{ir['name']} — LOWER BASEPLATE",
             material=mat_name,
-            callouts=[f"ALL INTERNAL CORNERS R >= {min_r:.1f} mm", "4x M2.5 TAP PILOT DIA 2.1 mm"],
+            callouts=[f"ALL INTERNAL CORNERS R >= {drawing_min_r:.2f} mm", "4x M2.5 TAP PILOT DIA 2.1 mm"],
         )
         artifacts["top_drawing_dxf"] = drawings_meta["top"]["dxf_path"]
         artifacts["top_drawing_svg"] = drawings_meta["top"]["svg_path"]
