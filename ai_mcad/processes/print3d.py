@@ -33,64 +33,88 @@ from ..ir import validate_ir
 
 
 def _make_45deg_top_plunger(
-    x_wall_inner: float,
-    x_tip: float,
-    y_center: float,
-    width_y: float,
+    wall_inner: float,
+    tip_coord: float,
+    center_t: float,
+    width_t: float,
     z_tip_low: float,
     z_tip_high: float,
+    direction: str = "west",
 ) -> cq.Solid:
-    """Create a 45°-topside cantilever actuator nub on the TOP shell extending inward to x_tip.
+    """Create a 45°-topside cantilever actuator nub on the TOP shell extending inward to tip_coord.
 
     Because the top shell prints inverted (-Z up), a 45° ramp sloping UPWARD in +Z_world
-    from (x_tip, z_tip_high) back to (x_wall_inner, z_tip_high + reach) becomes a 45°
+    from (tip_coord, z_tip_high) back to (wall_inner, z_tip_high + reach) becomes a 45°
     self-supporting slope on the print bed while keeping the entire plunger strictly above
     the PCB top surface (z_tip_low > board.thickness_mm) -> 0.000 mm³ PCB collision!
     """
-    reach = x_tip - x_wall_inner
+    inward_sign = 1.0 if direction in ("west", "south") else -1.0
+    reach = inward_sign * (tip_coord - wall_inner)
     z_top_wall = z_tip_high + max(0.2, reach)  # exact 45-degree slope when inverted
+    anchor = wall_inner - inward_sign * 0.8
     pts = [
-        (x_wall_inner - 0.8, z_tip_low),
-        (x_tip, z_tip_low),
-        (x_tip, z_tip_high),
-        (x_wall_inner, z_top_wall),
-        (x_wall_inner - 0.8, z_top_wall),
+        (anchor, z_tip_low),
+        (tip_coord, z_tip_low),
+        (tip_coord, z_tip_high),
+        (wall_inner, z_top_wall),
+        (anchor, z_top_wall),
     ]
-    wp = (
-        cq.Workplane("XZ")
-        .workplane(offset=-(y_center + width_y / 2.0))
-        .polyline(pts)
-        .close()
-        .extrude(width_y)
-    )
+    if direction in ("west", "east"):
+        wp = (
+            cq.Workplane("XZ")
+            .workplane(offset=-(center_t + width_t / 2.0))
+            .polyline(pts)
+            .close()
+            .extrude(width_t)
+        )
+    else:
+        wp = (
+            cq.Workplane("YZ")
+            .workplane(offset=center_t - width_t / 2.0)
+            .polyline(pts)
+            .close()
+            .extrude(width_t)
+        )
     return wp.solids().val()
 
 
 def _make_45deg_top_button_cap(
-    x_wall_outer: float,
+    wall_outer: float,
     protrusion: float,
-    y_center: float,
-    width_y: float,
+    center_t: float,
+    width_t: float,
     z_low: float,
     z_high: float,
+    direction: str = "west",
 ) -> cq.Solid:
-    """Create an ergonomic 45°-chamfered outer press pad protruding -X on the inverted-print top shell."""
-    x_tip = x_wall_outer - protrusion
+    """Create an ergonomic 45°-chamfered outer press pad protruding outward on the inverted-print top shell."""
+    outward_sign = -1.0 if direction in ("west", "south") else 1.0
+    tip_coord = wall_outer + outward_sign * protrusion
     z_top_wall = z_high + protrusion  # exact 45° self-supporting slope when printed inverted
+    anchor = wall_outer - outward_sign * 0.8
     pts = [
-        (x_wall_outer + 0.8, z_low),
-        (x_tip, z_low),
-        (x_tip, z_high),
-        (x_wall_outer, z_top_wall),
-        (x_wall_outer + 0.8, z_top_wall),
+        (anchor, z_low),
+        (tip_coord, z_low),
+        (tip_coord, z_high),
+        (wall_outer, z_top_wall),
+        (anchor, z_top_wall),
     ]
-    wp = (
-        cq.Workplane("XZ")
-        .workplane(offset=-(y_center + width_y / 2.0))
-        .polyline(pts)
-        .close()
-        .extrude(width_y)
-    )
+    if direction in ("west", "east"):
+        wp = (
+            cq.Workplane("XZ")
+            .workplane(offset=-(center_t + width_t / 2.0))
+            .polyline(pts)
+            .close()
+            .extrude(width_t)
+        )
+    else:
+        wp = (
+            cq.Workplane("YZ")
+            .workplane(offset=center_t - width_t / 2.0)
+            .polyline(pts)
+            .close()
+            .extrude(width_t)
+        )
     return wp.solids().val()
 
 
@@ -326,58 +350,95 @@ def build_print3d_enclosure(
         if style == "internal_clearance":
             continue
 
-        if style == "cantilever_button" and btn_cfg.get("enabled", True) and direction == "west":
-            # Compliant vertical top-anchored cantilever power button integrated into the TOP shell!
-            # Opens cleanly through the bottom shell West wall; flexes inward from z=13.5 down to z=2.3,
-            # keeping the entire 45° actuator plunger strictly ABOVE the PCB substrate (z >= 2.3 > 1.6 mm)!
-            cy = (bb["ymin"] + bb["ymax"]) / 2.0
+        if style == "cantilever_button" and btn_cfg.get("enabled", True) and direction in ("west", "east", "south", "north"):
+            # Compliant vertical top-anchored cantilever side button integrated into the TOP shell!
+            # Opens cleanly through the bottom shell wall; flexes inward directly onto the right-angle
+            # switch cap center while keeping the entire 45° actuator plunger strictly ABOVE PCB top.
             bw_btn = float(btn_cfg.get("beam_width_mm", 3.4))
             slot_g = float(btn_cfg.get("relief_slot_mm", 0.9))
             act_gap = float(btn_cfg.get("actuation_gap_mm", 0.35))
             ext_nub = float(btn_cfg.get("external_nub_mm", 1.2))
 
-            btn_z_lo = max(bt + 0.7, bb["zmin"] + 0.7)  # 2.3 mm -> strictly clears PCB top (1.6 mm) & nearby 0603 LEDs (2.2 mm)
-            btn_z_hi = min(bb["zmax"] + 0.1, btn_z_lo + 1.9)  # 4.2 mm
+            btn_z_lo = max(bt + 0.65, bb["zmin"] + 0.65)
+            btn_z_hi = max(btn_z_lo + 0.5, min(bb["zmax"] - 0.25, btn_z_lo + 1.55))
             beam_root_z = min(in_z1 - 2.0, 14.0)
+            plunger_w = min(bw_btn - 0.2, 2.4)
 
-            # Open bay in bottom shell West wall so the descending cantilever beam clears bottom shell completely
-            bay_y0 = cy - bw_btn / 2.0 - slot_g
-            bay_y1 = cy + bw_btn / 2.0 + slot_g
-            bot_bay = make_box(out_x0 - 2.0, in_x0 + 1.0, bay_y0, bay_y1, btn_z_lo - 0.5, split_z + lip_h_eff + 2.0)
-            bot_solid = bot_solid.cut(bot_bay)
+            if direction in ("west", "east"):
+                ct = (bb["ymin"] + bb["ymax"]) / 2.0
+                wall_in = in_x0 if direction == "west" else in_x1
+                wall_out = out_x0 if direction == "west" else out_x1
+                tip_coord = (bb["xmin"] - act_gap) if direction == "west" else (bb["xmax"] + act_gap)
+                w_lo, w_hi = min(wall_out, wall_in), max(wall_out, wall_in)
+                c_lo, c_hi = (w_lo - 2.0, w_hi + 1.0) if direction == "west" else (w_lo - 1.0, w_hi + 2.0)
 
-            # Extend top shell cantilever finger straight down from z_step_lo to btn_z_lo
-            finger = make_box(out_x0, in_x0, cy - bw_btn / 2.0, cy + bw_btn / 2.0, btn_z_lo, beam_root_z)
-            top_solid = top_solid.fuse(finger)
-            # Cut the two vertical compliant relief slots in top shell from btn_z_lo - 1 up to beam_root_z
-            for s_y0, s_y1 in (
-                (bay_y0, cy - bw_btn / 2.0),
-                (cy + bw_btn / 2.0, bay_y1),
-            ):
-                slot_cut = make_box(out_x0 - 2.0, in_x0 + 1.0, s_y0, s_y1, btn_z_lo - 1.0, beam_root_z)
-                top_solid = top_solid.cut(slot_cut)
+                bay_t0 = ct - bw_btn / 2.0 - slot_g
+                bay_t1 = ct + bw_btn / 2.0 + slot_g
+                bot_bay = make_box(c_lo, c_hi, bay_t0, bay_t1, btn_z_lo - 0.5, split_z + lip_h_eff + 2.0)
+                bot_solid = bot_solid.cut(bot_bay)
 
-            # Add 45°-topside inward plunger facing SW_PWR (stops actuation_gap_mm short of SW_PWR, 0° overhang when inverted!)
-            x_tip = bb["xmin"] - act_gap
-            plunger = _make_45deg_top_plunger(
-                x_wall_inner=in_x0,
-                x_tip=x_tip,
-                y_center=cy,
-                width_y=min(bw_btn - 0.2, 3.0),
-                z_tip_low=btn_z_lo,
-                z_tip_high=btn_z_hi,
-            )
-            # Add 45°-topside external ergonomic press pad
+                finger = make_box(w_lo, w_hi, ct - bw_btn / 2.0, ct + bw_btn / 2.0, btn_z_lo, beam_root_z)
+                top_solid = top_solid.fuse(finger)
+                for s_t0, s_t1 in (
+                    (bay_t0, ct - bw_btn / 2.0),
+                    (ct + bw_btn / 2.0, bay_t1),
+                ):
+                    slot_cut = make_box(c_lo, c_hi, s_t0, s_t1, btn_z_lo - 1.0, beam_root_z)
+                    top_solid = top_solid.cut(slot_cut)
+            else:
+                ct = (bb["xmin"] + bb["xmax"]) / 2.0
+                wall_in = in_y0 if direction == "south" else in_y1
+                wall_out = out_y0 if direction == "south" else out_y1
+                tip_coord = (bb["ymin"] - act_gap) if direction == "south" else (bb["ymax"] + act_gap)
+                w_lo, w_hi = min(wall_out, wall_in), max(wall_out, wall_in)
+                c_lo, c_hi = (w_lo - 2.0, w_hi + 1.0) if direction == "south" else (w_lo - 1.0, w_hi + 2.0)
+
+                bay_t0 = ct - bw_btn / 2.0 - slot_g
+                bay_t1 = ct + bw_btn / 2.0 + slot_g
+                bot_bay = make_box(bay_t0, bay_t1, c_lo, c_hi, btn_z_lo - 0.5, split_z + lip_h_eff + 2.0)
+                bot_solid = bot_solid.cut(bot_bay)
+
+                finger = make_box(ct - bw_btn / 2.0, ct + bw_btn / 2.0, w_lo, w_hi, btn_z_lo, beam_root_z)
+                top_solid = top_solid.fuse(finger)
+                for s_t0, s_t1 in (
+                    (bay_t0, ct - bw_btn / 2.0),
+                    (ct + bw_btn / 2.0, bay_t1),
+                ):
+                    slot_cut = make_box(s_t0, s_t1, c_lo, c_hi, btn_z_lo - 1.0, beam_root_z)
+                    top_solid = top_solid.cut(slot_cut)
+
+            inward_sign = 1.0 if direction in ("west", "south") else -1.0
+            if inward_sign * (tip_coord - wall_in) > 0.05:
+                plunger = _make_45deg_top_plunger(
+                    wall_inner=wall_in,
+                    tip_coord=tip_coord,
+                    center_t=ct,
+                    width_t=plunger_w,
+                    z_tip_low=btn_z_lo,
+                    z_tip_high=btn_z_hi,
+                    direction=direction,
+                )
+                top_solid = top_solid.fuse(plunger)
             cap = _make_45deg_top_button_cap(
-                x_wall_outer=out_x0,
+                wall_outer=wall_out,
                 protrusion=ext_nub,
-                y_center=cy,
-                width_y=bw_btn,
+                center_t=ct,
+                width_t=bw_btn,
                 z_low=btn_z_lo,
                 z_high=btn_z_hi + 0.6,
+                direction=direction,
             )
-            top_solid = top_solid.fuse(plunger).fuse(cap)
-            port_records.append({"port_id": pid, "direction": direction, "style": style, "actuation_gap_mm": act_gap})
+            top_solid = top_solid.fuse(cap)
+            port_records.append(
+                {
+                    "port_id": pid,
+                    "direction": direction,
+                    "style": style,
+                    "actuation_gap_mm": act_gap,
+                    "plunger_z_mm": [round(btn_z_lo, 3), round(btn_z_hi, 3)],
+                    "plunger_width_mm": round(plunger_w, 3),
+                }
+            )
             continue
 
         if direction == "east":

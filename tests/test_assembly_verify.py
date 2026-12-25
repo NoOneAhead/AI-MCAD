@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
+
 import cadquery as cq
 
 from ai_mcad.assembly_verify import verify_assembly
+from ai_mcad.contract import compute_contract_sha256
 from ai_mcad.geometry import make_box
 from ai_mcad.ir import propose_enclosure_ir
 from ai_mcad.processes.cnc import build_cnc_enclosure
@@ -67,6 +70,14 @@ def test_all_three_processes_zero_interference_positive(rpi5_contract):
         for ip in internal_ports.values():
             assert ip["passed"] is True
             assert ip["corridor_blocked_mm3"] == 0.0
+        sw_row = next(r for r in ver["port_clearances"]["ports"] if r["port_id"] == "SW_PWR")
+        assert sw_row["actuation_direction"] == "west"
+        assert sw_row["actuation_axis_matched"] is True
+        assert sw_row["passed"] is True
+        if proc == "fdm_3d_print":
+            assert sw_row["style"] == "cantilever_button"
+            assert sw_row["plunger_face_gap_mm"] is not None
+            assert 0.05 <= sw_row["plunger_face_gap_mm"] <= 1.0
         if ver["companion_step_verification"] is not None:
             assert ver["companion_step_verification"]["passed"] is True
             assert ver["companion_step_verification"]["interference_volume_mm3"] == 0.0
@@ -210,5 +221,91 @@ def test_assembly_verifier_catches_tall_port_opening_gap_negative(rpi5_contract)
     assert usbc_row["opening_top_gap_mm"] is not None and usbc_row["opening_top_gap_mm"] > 3.4
     assert usbc_row["opening_top_gap_passed"] is False
     assert usbc_row["passed"] is False
+    assert ver["port_clearances"]["passed"] is False
+    assert ver["passed"] is False
+
+
+def test_right_angle_button_cantilever_actuation_axis_positive(rpi5_contract):
+    ir = propose_enclosure_ir(rpi5_contract, "fdm_3d_print")
+    sw_ir = next(p for p in ir["ports"] if p["port_id"] == "SW_PWR")
+    assert sw_ir["direction"] == "west"
+    assert sw_ir["style"] == "cantilever_button"
+
+    res = build_print3d_enclosure(rpi5_contract, ir)
+    ver = verify_assembly(rpi5_contract, res["solids"], ir=ir, companion_step_path="")
+    assert ver["passed"] is True
+    assert ver["interference_volume_mm3"] == 0.0
+    sw_row = next(r for r in ver["port_clearances"]["ports"] if r["port_id"] == "SW_PWR")
+    assert sw_row["direction"] == "west"
+    assert sw_row["style"] == "cantilever_button"
+    assert sw_row["actuation_direction"] == "west"
+    assert sw_row["actuation_axis_matched"] is True
+    assert sw_row["plunger_face_gap_mm"] is not None
+    assert abs(sw_row["plunger_face_gap_mm"] - 0.35) <= 0.02
+    assert sw_row["corridor_blocked_mm3"] == 0.0
+    assert sw_row["passed"] is True
+
+
+def test_vertical_button_forced_side_cantilever_rejected_negative(rpi5_contract):
+    # Convert SW_PWR into a vertical +z top-actuated tactile switch in a resealed contract
+    vert_contract = copy.deepcopy(rpi5_contract)
+    for p in vert_contract["ports"]:
+        if p["id"] == "SW_PWR":
+            p["actuation_axis_local"] = "+z"
+            p["actuation_direction"] = "top"
+            p["direction"] = "top"
+    vert_contract["ports_by_direction"]["west"] = [
+        pid for pid in vert_contract["ports_by_direction"]["west"] if pid != "SW_PWR"
+    ]
+    vert_contract["ports_by_direction"]["top"] = sorted(
+        vert_contract["ports_by_direction"]["top"] + ["SW_PWR"]
+    )
+    vert_contract["contract_sha256"] = compute_contract_sha256(vert_contract)
+
+    # First verify propose_enclosure_ir refuses cantilever_button for a vertical +z switch
+    safe_ir = propose_enclosure_ir(vert_contract, "fdm_3d_print")
+    safe_sw = next(p for p in safe_ir["ports"] if p["port_id"] == "SW_PWR")
+    assert safe_sw["direction"] == "top"
+    assert safe_sw["style"] == "cutout"
+
+    # Now force a West-wall cantilever_button onto the vertical +z switch and verify the gate blocks it!
+    valid_ir = propose_enclosure_ir(rpi5_contract, "fdm_3d_print")
+    res = build_print3d_enclosure(rpi5_contract, valid_ir)
+    forced_ir = copy.deepcopy(valid_ir)
+    forced_ir["contract_ref"]["contract_sha256"] = vert_contract["contract_sha256"]
+    sw_pir = next(p for p in forced_ir["ports"] if p["port_id"] == "SW_PWR")
+    sw_pir["direction"] = "west"
+    sw_pir["style"] = "cantilever_button"
+
+    ver = verify_assembly(vert_contract, res["solids"], ir=forced_ir, companion_step_path="")
+    assert ver["passed"] is False
+    assert ver["port_clearances"]["passed"] is False
+    sw_row = next(r for r in ver["port_clearances"]["ports"] if r["port_id"] == "SW_PWR")
+    assert sw_row["direction"] == "west"
+    assert sw_row["style"] == "cantilever_button"
+    assert sw_row["actuation_direction"] == "top"
+    assert sw_row["actuation_axis_matched"] is False
+    assert sw_row["plunger_face_gap_mm"] is None
+    assert sw_row["passed"] is False
+
+
+def test_cantilever_button_missing_frontal_plunger_rejected_negative(rpi5_contract):
+    ir = propose_enclosure_ir(rpi5_contract, "fdm_3d_print")
+    res = build_print3d_enclosure(rpi5_contract, ir)
+    sw = next(p for p in rpi5_contract["ports"] if p["id"] == "SW_PWR")
+    bb = sw["bbox_mm"]
+    # Trim off the inward plunger directly ahead of SW_PWR while keeping the outer beam intact
+    trim = make_box(bb["xmin"] - 1.05, bb["xmin"] - 0.01, bb["ymin"] - 2.0, bb["ymax"] + 2.0, bb["zmin"], bb["zmax"] + 2.0)
+    bad_solids = {
+        "bottom_shell": res["solids"]["bottom_shell"],
+        "top_shell": res["solids"]["top_shell"].cut(trim),
+    }
+    ver = verify_assembly(rpi5_contract, bad_solids, ir=ir, companion_step_path="")
+    assert ver["interference_volume_mm3"] == 0.0
+    sw_row = next(r for r in ver["port_clearances"]["ports"] if r["port_id"] == "SW_PWR")
+    assert sw_row["actuation_direction"] == "west"
+    assert sw_row["actuation_axis_matched"] is True
+    assert sw_row["plunger_face_gap_mm"] is None
+    assert sw_row["passed"] is False
     assert ver["port_clearances"]["passed"] is False
     assert ver["passed"] is False

@@ -66,7 +66,7 @@ def _default_ports_ir(contract: dict[str, Any], process: str) -> list[dict[str, 
             clearance = 0.8
 
         style = "cutout"
-        if cat == "button" and process.endswith("3d_print"):
+        if cat == "button" and process.endswith("3d_print") and direction in ("east", "west", "north", "south"):
             style = "cantilever_button"
         elif cat == "led":
             style = "viewport"
@@ -162,7 +162,10 @@ def propose_enclosure_ir(
             "ports": _default_ports_ir(contract, process),
             "features": {
                 "cantilever_button": {
-                    "enabled": any(p["category"] == "button" for p in contract.get("ports", [])),
+                    "enabled": any(
+                        p["category"] == "button" and p.get("direction") in ("east", "west", "north", "south")
+                        for p in contract.get("ports", [])
+                    ),
                     "beam_width_mm": 3.4,
                     "relief_slot_mm": 0.9,
                     "actuation_gap_mm": 0.35,

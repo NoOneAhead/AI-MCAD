@@ -38,6 +38,9 @@ RECESS_MIN_MM = -1.5
 RECESS_MAX_MM = 1.2
 OPENING_TOP_GAP_MIN_MM = 0.15
 OPENING_TOP_GAP_MAX_MM = 1.25
+BUTTON_PLUNGER_GAP_MIN_MM = 0.05
+BUTTON_PLUNGER_GAP_MAX_MM = 1.0
+_SIDE_DIRECTIONS = ("east", "west", "north", "south")
 
 
 def _fast_bbox(shape_wrapped) -> tuple[float, float, float, float, float, float]:
@@ -307,6 +310,65 @@ def _measure_opening_top_gap_mm(
     return round(best_open_top_z - float(bb["zmax"]), 4)
 
 
+def _measure_button_plunger_face_gap_mm(
+    enclosure_solids: dict[str, cq.Shape],
+    actuation_direction: str,
+    bb: dict[str, float],
+) -> float | None:
+    """Measure the frontal gap from a side-actuated switch face to an aligned enclosure plunger.
+
+    Constructs a directional B-Rep probe volume immediately in front of the switch actuation face
+    along ``actuation_direction`` (up to ``BUTTON_PLUNGER_GAP_MAX_MM`` ahead of the face) so a
+    misaligned lateral wall or overly distant feature cannot falsely satisfy plunger reach.
+    """
+    if actuation_direction not in _SIDE_DIRECTIONS:
+        return None
+
+    cx = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+    cy = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+    cz = 0.5 * (float(bb["zmin"]) + float(bb["zmax"]))
+    hx = min(0.8, max(0.2, 0.35 * (float(bb["xmax"]) - float(bb["xmin"]))))
+    hy = min(0.8, max(0.2, 0.35 * (float(bb["ymax"]) - float(bb["ymin"]))))
+    hz = min(0.6, max(0.2, 0.35 * (float(bb["zmax"]) - float(bb["zmin"]))))
+    probe_reach = BUTTON_PLUNGER_GAP_MAX_MM
+
+    if actuation_direction == "west":
+        probe = make_box(float(bb["xmin"]) - probe_reach, float(bb["xmin"]), cy - hy, cy + hy, cz - hz, cz + hz)
+    elif actuation_direction == "east":
+        probe = make_box(float(bb["xmax"]), float(bb["xmax"]) + probe_reach, cy - hy, cy + hy, cz - hz, cz + hz)
+    elif actuation_direction == "south":
+        probe = make_box(cx - hx, cx + hx, float(bb["ymin"]) - probe_reach, float(bb["ymin"]), cz - hz, cz + hz)
+    else:  # north
+        probe = make_box(cx - hx, cx + hx, float(bb["ymax"]), float(bb["ymax"]) + probe_reach, cz - hz, cz + hz)
+
+    best_gap: float | None = None
+    for eshp in enclosure_solids.values():
+        if not _bboxes_overlap(_fast_bbox(eshp.wrapped), _fast_bbox(probe.wrapped)):
+            continue
+        cmn = BRepAlgoAPI_Common(eshp.wrapped, probe.wrapped)
+        cmn.Build()
+        if not cmn.IsDone() or cmn.Shape().IsNull():
+            continue
+        slice_shp = cq.Shape.cast(cmn.Shape())
+        props = GProp_GProps()
+        BRepGProp.VolumeProperties_s(slice_shp.wrapped, props)
+        if float(props.Mass()) <= 1e-4:
+            continue
+        sbb = solid_bbox_mm(slice_shp)
+        if actuation_direction == "west":
+            gap = float(bb["xmin"]) - sbb["xmax"]
+        elif actuation_direction == "east":
+            gap = sbb["xmin"] - float(bb["xmax"])
+        elif actuation_direction == "south":
+            gap = float(bb["ymin"]) - sbb["ymax"]
+        else:
+            gap = sbb["ymin"] - float(bb["ymax"])
+        if best_gap is None or gap < best_gap:
+            best_gap = gap
+
+    return round(float(best_gap), 4) if best_gap is not None else None
+
+
 def verify_assembly(
     contract: dict[str, Any],
     enclosure_solids: dict[str, cq.Shape],
@@ -502,9 +564,21 @@ def verify_assembly(
     port_rows: list[dict[str, Any]] = []
 
     for pid, p in port_map.items():
+        pir = ir_ports_by_id.get(pid)
         style = ir_port_styles.get(pid, "cutout")
         bb = p["bbox_mm"]
-        direction = p["direction"]
+        ir_direction = (pir.get("direction") if pir else None) or p["direction"]
+        direction = ir_direction
+        is_button = p.get("category") == "button" or (pir is not None and pir.get("category") == "button")
+        actuation_direction = (p.get("actuation_direction") or p["direction"]) if is_button else None
+        actuation_axis_matched: bool | None = None
+        if is_button:
+            if style == "cantilever_button":
+                actuation_axis_matched = bool(
+                    ir_direction == actuation_direction and actuation_direction in _SIDE_DIRECTIONS
+                )
+            else:
+                actuation_axis_matched = bool(ir_direction == actuation_direction)
 
         if style == "internal_clearance":
             # Real OpenCASCADE B-Rep internal harness plug mating-clearance verification
@@ -531,31 +605,57 @@ def verify_assembly(
                 )
             blocked_vol = sum(brep_intersection_volume_mm3(plug_vol, eshp) for eshp in enclosure_solids.values())
             min_clr = min(brep_min_distance_mm(plug_vol, eshp) for eshp in enclosure_solids.values())
-            port_rows.append(
-                {
-                    "port_id": pid,
-                    "direction": direction,
-                    "style": style,
-                    "required_mating_z_mm": req_z,
-                    "measured_clearance_mm": min_clr,
-                    "corridor_blocked_mm3": round(blocked_vol, 5),
-                    "passed": blocked_vol == 0.0,
-                }
-            )
+            row_int: dict[str, Any] = {
+                "port_id": pid,
+                "direction": direction,
+                "style": style,
+                "required_mating_z_mm": req_z,
+                "measured_clearance_mm": min_clr,
+                "corridor_blocked_mm3": round(blocked_vol, 5),
+                "passed": blocked_vol == 0.0,
+            }
+            if is_button:
+                row_int["actuation_direction"] = actuation_direction
+                row_int["actuation_axis_matched"] = actuation_axis_matched
+                row_int["plunger_face_gap_mm"] = None
+                row_int["passed"] = bool(row_int["passed"] and actuation_axis_matched)
+            port_rows.append(row_int)
             continue
 
         if style == "cantilever_button":
-            # Verify actuator plunger clears switch body (0 interference) AND is within actuation reach (<= 1.0 mm)
+            # Permanent actuation-axis alignment + frontal plunger face-gap gate:
+            # 1. Switch actuation_direction must be a side direction and match IR direction.
+            # 2. Switch body vs enclosure B-Rep interference must be 0.0 mm^3.
+            # 3. Frontal plunger probe directly ahead of actuation face must measure gap in [0.05, 1.0] mm.
             sw_solid = pcb["components"][pid]
+            sw_interference = sum(brep_intersection_volume_mm3(sw_solid, eshp) for eshp in enclosure_solids.values())
             min_d = min(brep_min_distance_mm(sw_solid, eshp) for eshp in enclosure_solids.values())
-            ok = 0.05 <= min_d <= 1.0
+            axis_ok = bool(actuation_axis_matched) if is_button else (direction in _SIDE_DIRECTIONS)
+            plunger_gap = (
+                _measure_button_plunger_face_gap_mm(enclosure_solids, actuation_direction or direction, bb)
+                if (actuation_direction or direction) in _SIDE_DIRECTIONS
+                else None
+            )
+            gap_ok = (
+                plunger_gap is not None
+                and BUTTON_PLUNGER_GAP_MIN_MM <= plunger_gap <= BUTTON_PLUNGER_GAP_MAX_MM
+            )
+            ok = bool(
+                axis_ok
+                and sw_interference == 0.0
+                and BUTTON_PLUNGER_GAP_MIN_MM <= min_d <= BUTTON_PLUNGER_GAP_MAX_MM
+                and gap_ok
+            )
             port_rows.append(
                 {
                     "port_id": pid,
                     "direction": direction,
                     "style": style,
+                    "actuation_direction": actuation_direction,
+                    "actuation_axis_matched": axis_ok,
+                    "plunger_face_gap_mm": plunger_gap,
                     "measured_clearance_mm": min_d,
-                    "corridor_blocked_mm3": 0.0,
+                    "corridor_blocked_mm3": round(sw_interference, 5),
                     "passed": ok,
                 }
             )
@@ -632,6 +732,11 @@ def verify_assembly(
             "corridor_blocked_mm3": round(blocked_vol, 5),
         }
         port_ok = blocked_vol == 0.0 and min_clr >= 0.15
+        if is_button:
+            row["actuation_direction"] = actuation_direction
+            row["actuation_axis_matched"] = actuation_axis_matched
+            row["plunger_face_gap_mm"] = None
+            port_ok = port_ok and bool(actuation_axis_matched)
         if p.get("category") in ("shielded_io", "card_slot") and direction in ("east", "west", "south", "north"):
             recess_mm = _measure_port_recess_depth_mm(enc_intersectors, direction, bb, enc_bounds)
             recess_ok = recess_mm is not None and RECESS_MIN_MM <= recess_mm <= RECESS_MAX_MM
@@ -711,6 +816,7 @@ def verify_assembly(
             "passed": ports_passed,
             "recess_limit_mm": [RECESS_MIN_MM, RECESS_MAX_MM],
             "opening_top_gap_limit_mm": [OPENING_TOP_GAP_MIN_MM, OPENING_TOP_GAP_MAX_MM],
+            "plunger_face_gap_limit_mm": [BUTTON_PLUNGER_GAP_MIN_MM, BUTTON_PLUNGER_GAP_MAX_MM],
             "ports": port_rows,
         },
         "rf_keepout": {

@@ -11,10 +11,20 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 CONTRACT_SCHEMA = "ai-mcad/mechanical-contract/1.0"
+VALID_ACTUATION_AXES = ("+x", "-x", "+y", "-y", "+z", "-z")
+_LOCAL_AXIS_VECTORS: dict[str, tuple[float, float, float]] = {
+    "+x": (1.0, 0.0, 0.0),
+    "-x": (-1.0, 0.0, 0.0),
+    "+y": (0.0, 1.0, 0.0),
+    "-y": (0.0, -1.0, 0.0),
+    "+z": (0.0, 0.0, 1.0),
+    "-z": (0.0, 0.0, -1.0),
+}
 
 # Semantic classification tokens (vendor/board agnostic)
 _TOP_ENTRY_TOKENS = (
@@ -225,17 +235,90 @@ def _tokens_match(text: str, tokens: tuple[str, ...]) -> bool:
     return any(tok in u for tok in tokens)
 
 
+def transform_actuation_axis(axis: str, rot_deg: float = 0.0, bottom: bool = False) -> str:
+    """Transform a component-local actuation axis into board-level world direction.
+
+    Follows the exact AI-EDA placement coordinate convention:
+    1. When ``bottom=True``, mirror across the local Y axis (``side = -1`` flips local ``u`` and ``z``).
+    2. Rotate counter-clockwise around ``+Z`` by ``rot_deg`` degrees.
+    3. Map the resulting unit vector to ``east | west | north | south | top | bottom``.
+    """
+    if not isinstance(axis, str) or axis not in _LOCAL_AXIS_VECTORS:
+        raise ValueError(
+            f"Invalid actuation_axis {axis!r}; expected one of {VALID_ACTUATION_AXES}"
+        )
+    u, v, w = _LOCAL_AXIS_VECTORS[axis]
+    side = -1.0 if bottom else 1.0
+    u1 = side * u
+    v1 = v
+    w1 = side * w
+
+    rad = math.radians(float(rot_deg) % 360.0)
+    c, s = math.cos(rad), math.sin(rad)
+    wx = u1 * c - v1 * s
+    wy = u1 * s + v1 * c
+    wz = w1
+
+    ax, ay, az = abs(wx), abs(wy), abs(wz)
+    if az >= ax and az >= ay:
+        return "top" if wz >= 0.0 else "bottom"
+    if ax >= ay:
+        return "east" if wx >= 0.0 else "west"
+    return "north" if wy >= 0.0 else "south"
+
+
+def _has_right_angle_button_marker(kind: str, mpn: str) -> bool:
+    tokens = set(re.split(r"[^A-Z0-9]+", f"{kind} {mpn}".upper()))
+    return (
+        "RA" in tokens
+        or "SIDE" in tokens
+        or "RIGHTANGLE" in tokens
+        or ("RIGHT" in tokens and "ANGLE" in tokens)
+    )
+
+
+def resolve_button_actuation(
+    part: dict[str, Any],
+    nearest_edge: str,
+    nearest_dist: float,
+) -> tuple[str | None, str]:
+    """Resolve ``(actuation_axis_local, actuation_direction)`` for a button component.
+
+    Uses explicit ``package.source.actuation_axis`` when provided. For legacy ``design.json``
+    inputs without ``actuation_axis``, only infers side actuation from ``nearest_edge`` when
+    ``package.kind`` / ``mpn`` explicitly denotes a right-angle / side-actuated switch and
+    ``nearest_dist <= 5.0`` mm; standard vertical tactile switches always default to
+    ``"bottom" if bottom else "top"``.
+    """
+    pkg = part.get("package") or {}
+    src = pkg.get("source") or {}
+    is_bottom = bool(part.get("bottom", False))
+    rot_deg = float(part.get("rot", 0.0))
+
+    raw_axis = src.get("actuation_axis")
+    if raw_axis is not None:
+        return raw_axis, transform_actuation_axis(raw_axis, rot_deg=rot_deg, bottom=is_bottom)
+
+    kind = str(pkg.get("kind", ""))
+    mpn = str(part.get("mpn", ""))
+    if _has_right_angle_button_marker(kind, mpn) and nearest_dist <= 5.0:
+        return None, nearest_edge
+
+    return None, ("bottom" if is_bottom else "top")
+
+
 def _classify_part(
     part: dict[str, Any],
     bbox: dict[str, float],
     board_w: float,
     board_h: float,
-) -> tuple[str | None, str | None, str | None]:
-    """Return (port_category, access_direction, special_role).
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return (port_category, access_direction, special_role, actuation_axis_local).
 
     port_category: 'shielded_io' | 'ribbon_fpc' | 'card_slot' | 'header' | 'button' | 'led' | None
     access_direction: 'east' | 'west' | 'north' | 'south' | 'top' | 'bottom' | None
     special_role: 'thermal_primary' | 'thermal_secondary' | 'rf_keepout' | None
+    actuation_axis_local: declared local actuation_axis for buttons, else None
     """
     pid = str(part.get("id", ""))
     mpn = str(part.get("mpn", ""))
@@ -288,33 +371,33 @@ def _classify_part(
     is_led = not is_passive and not is_ic and _tokens_match(combined, _LED_TOKENS)
 
     if is_btn:
-        direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
-        return "button", direction, special_role
+        act_axis_local, act_direction = resolve_button_actuation(part, nearest_edge, nearest_dist)
+        return "button", act_direction, special_role, act_axis_local
 
     if is_led:
         direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
-        return "led", direction, special_role
+        return "led", direction, special_role, None
 
     if is_connector_flag or is_ref_conn or (not is_ic and not is_passive and _tokens_match(combined, _EDGE_CONNECTOR_TOKENS)):
         if _tokens_match(combined, ("MICROSD", "SD_CARD", "SDCARD")):
             direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
-            return "card_slot", direction, special_role
+            return "card_slot", direction, special_role, None
 
         if _tokens_match(combined, ("PCIE",)):
             direction = nearest_edge if nearest_dist <= 5.0 else "top"
-            return "ribbon_fpc", direction, special_role
+            return "ribbon_fpc", direction, special_role, None
 
         if _tokens_match(combined, _TOP_ENTRY_TOKENS) and not is_connector_flag:
             cat = "ribbon_fpc" if _tokens_match(combined, ("FPC", "ZIF", "CSI", "DSI")) else "header"
-            return cat, ("bottom" if is_bottom else "top"), special_role
+            return cat, ("bottom" if is_bottom else "top"), special_role, None
 
         if is_connector_flag or nearest_dist <= 4.0:
             cat = "shielded_io" if (is_connector_flag or _tokens_match(combined, ("USB", "HDMI", "RJ45", "ETH"))) else "header"
-            return cat, nearest_edge, special_role
+            return cat, nearest_edge, special_role, None
 
-        return "header", ("bottom" if is_bottom else "top"), special_role
+        return "header", ("bottom" if is_bottom else "top"), special_role, None
 
-    return None, None, special_role
+    return None, None, special_role, None
 
 
 def _default_port_clearance(category: str) -> float:
@@ -415,7 +498,7 @@ def extract_mechanical_contract(
         pkg = pt.get("package") or {}
         kind = str(pkg.get("kind", ""))
 
-        port_cat, access_dir, special_role = _classify_part(pt, bbox, board_w, board_h)
+        port_cat, access_dir, special_role, act_axis_local = _classify_part(pt, bbox, board_w, board_h)
 
         comp_entry = {
             "id": pid,
@@ -456,19 +539,21 @@ def extract_mechanical_contract(
             else:
                 opening_wh = [bbox["dx"], bbox["dy"]]
 
-            ports.append(
-                {
-                    "id": pid,
-                    "mpn": mpn,
-                    "package_kind": kind,
-                    "category": port_cat,
-                    "side": "bottom" if is_bottom else "top",
-                    "direction": access_dir,
-                    "bbox_mm": comp_entry["bbox_mm"],
-                    "opening_size_mm": [_round4(opening_wh[0]), _round4(opening_wh[1])],
-                    "recommended_clearance_mm": _default_port_clearance(port_cat),
-                }
-            )
+            port_entry: dict[str, Any] = {
+                "id": pid,
+                "mpn": mpn,
+                "package_kind": kind,
+                "category": port_cat,
+                "side": "bottom" if is_bottom else "top",
+                "direction": access_dir,
+                "bbox_mm": comp_entry["bbox_mm"],
+                "opening_size_mm": [_round4(opening_wh[0]), _round4(opening_wh[1])],
+                "recommended_clearance_mm": _default_port_clearance(port_cat),
+            }
+            if port_cat == "button":
+                port_entry["actuation_axis_local"] = act_axis_local
+                port_entry["actuation_direction"] = access_dir
+            ports.append(port_entry)
 
         # Thermal budget overrides/augments heuristic thermal classification when present
         budget_info: dict[str, Any] | None = None

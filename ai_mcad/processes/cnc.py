@@ -291,7 +291,15 @@ def build_cnc_enclosure(
             elif hy > bh * 0.7:
                 fin_y1 = min(fin_y1, hy - 4.5)
 
-        # Avoid top-entry ports (GPIO, CSI/DSI)
+        # Avoid RF keepout windows first (push fin deck east/west of RF window)
+        for rfw in ir.get("rf_windows") or []:
+            w = rfw["window_mm"]
+            if float(w["xmax"]) < bw * 0.45:
+                fin_x0 = max(fin_x0, float(w["xmax"]) + 2.0)
+            elif float(w["xmin"]) > bw * 0.55:
+                fin_x1 = min(fin_x1, float(w["xmin"]) - 2.0)
+
+        # Avoid top-entry ports whose X span overlaps the heatsink fin deck (GPIO, CSI/DSI, etc.)
         for pir in ir.get("ports", []):
             if pir["direction"] != "top" or pir.get("style") == "internal_clearance":
                 continue
@@ -300,18 +308,13 @@ def build_cnc_enclosure(
                 continue
             bb = p["bbox_mm"]
             clr = float(pir.get("clearance_mm", 0.9))
+            pad_x = max(clr, 1.4) + 2.0
+            if bb["xmax"] + pad_x < fin_x0 or bb["xmin"] - pad_x > fin_x1:
+                continue
             if bb["ymax"] < bh * 0.35:
                 fin_y0 = max(fin_y0, bb["ymax"] + clr + 2.0)
             elif bb["ymin"] > bh * 0.65:
                 fin_y1 = min(fin_y1, bb["ymin"] - clr - 2.0)
-
-        # Avoid RF keepout windows (push fin deck east of RF window when RF sits on West side)
-        for rfw in ir.get("rf_windows") or []:
-            w = rfw["window_mm"]
-            if float(w["xmax"]) < bw * 0.45:
-                fin_x0 = max(fin_x0, float(w["xmax"]) + 2.0)
-            elif float(w["xmin"]) > bw * 0.55:
-                fin_x1 = min(fin_x1, float(w["xmin"]) - 2.0)
 
         if (fin_x1 - fin_x0) >= 12.0 and (fin_y1 - fin_y0) >= 8.0:
             # Build clean monolithic fins rising directly from fin_base_z (rounded outer corners)
