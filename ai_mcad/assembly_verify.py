@@ -25,12 +25,17 @@ from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.GeomAbs import GeomAbs_Cylinder
+from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
 from OCP.GProp import GProp_GProps
+from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
 from OCP.TopAbs import TopAbs_FACE
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS
 
 from .geometry import build_pcb_brep, make_box, solid_bbox_mm
+
+RECESS_MIN_MM = -1.5
+RECESS_MAX_MM = 1.2
 
 
 def _fast_bbox(shape_wrapped) -> tuple[float, float, float, float, float, float]:
@@ -103,6 +108,138 @@ def _extract_vertical_cylinders(shape: cq.Shape) -> list[dict[str, float]]:
                 )
         exp.Next()
     return cyls
+
+
+def _eval_face_outward_normal(face, u: float, v: float) -> tuple[float, float, float] | None:
+    from OCP.gp import gp_Pnt as _Pnt, gp_Vec
+    from OCP.TopAbs import TopAbs_REVERSED
+
+    surf = BRepAdaptor_Surface(face, True)
+    p = _Pnt()
+    d1u = gp_Vec()
+    d1v = gp_Vec()
+    surf.D1(u, v, p, d1u, d1v)
+    n = d1u.Crossed(d1v)
+    mag = n.Magnitude()
+    if mag < 1e-9:
+        return None
+    n.Normalize()
+    if face.Orientation() == TopAbs_REVERSED:
+        n.Reverse()
+    return (float(n.X()), float(n.Y()), float(n.Z()))
+
+
+def _measure_port_recess_depth_mm(
+    intersectors: list[IntCurvesFace_ShapeIntersector],
+    direction: str,
+    bb: dict[str, float],
+    enc_bounds: dict[str, float],
+) -> float | None:
+    """Measure local panel recess_depth_mm around an external side port using exact OCCT B-Rep raycasts.
+
+    Positive value means the connector front face is recessed inside the local outer panel surface;
+    negative value means the connector protrudes past the outer panel surface.
+    Steps radially outward from the port bounding box so stepped outer bezel pocket floors are detected
+    directly rather than the farther nominal outer enclosure wall.
+    """
+    if direction == "east":
+        n_out = (1.0, 0.0, 0.0)
+        front = float(bb["xmax"])
+        ray_start = max(float(enc_bounds["xmax"]), front) + 20.0
+        min_valid_coord = front - 4.5
+        u0, u1 = float(bb["ymin"]), float(bb["ymax"])
+        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+
+        def _make_ray(u: float, v: float) -> gp_Lin:
+            return gp_Lin(gp_Pnt(ray_start, u, v), gp_Dir(-1.0, 0.0, 0.0))
+
+    elif direction == "west":
+        n_out = (-1.0, 0.0, 0.0)
+        front = float(bb["xmin"])
+        ray_start = min(float(enc_bounds["xmin"]), front) - 20.0
+        min_valid_coord = -front - 4.5
+        u0, u1 = float(bb["ymin"]), float(bb["ymax"])
+        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+
+        def _make_ray(u: float, v: float) -> gp_Lin:
+            return gp_Lin(gp_Pnt(ray_start, u, v), gp_Dir(1.0, 0.0, 0.0))
+
+    elif direction == "north":
+        n_out = (0.0, 1.0, 0.0)
+        front = float(bb["ymax"])
+        ray_start = max(float(enc_bounds["ymax"]), front) + 20.0
+        min_valid_coord = front - 4.5
+        u0, u1 = float(bb["xmin"]), float(bb["xmax"])
+        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+
+        def _make_ray(u: float, v: float) -> gp_Lin:
+            return gp_Lin(gp_Pnt(u, ray_start, v), gp_Dir(0.0, -1.0, 0.0))
+
+    elif direction == "south":
+        n_out = (0.0, -1.0, 0.0)
+        front = float(bb["ymin"])
+        ray_start = min(float(enc_bounds["ymin"]), front) - 20.0
+        min_valid_coord = -front - 4.5
+        u0, u1 = float(bb["xmin"]), float(bb["xmax"])
+        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+
+        def _make_ray(u: float, v: float) -> gp_Lin:
+            return gp_Lin(gp_Pnt(u, ray_start, v), gp_Dir(0.0, 1.0, 0.0))
+
+    else:
+        return None
+
+    def _probe_point(u: float, v: float) -> float | None:
+        line = _make_ray(u, v)
+        best_outward_coord: float | None = None
+        for inter in intersectors:
+            inter.Perform(line, 0.0, 80.0)
+            if not inter.IsDone():
+                continue
+            for idx in range(1, inter.NbPnt() + 1):
+                pnt = inter.Pnt(idx)
+                face = inter.Face(idx)
+                normal = _eval_face_outward_normal(face, inter.UParameter(idx), inter.VParameter(idx))
+                if normal is None:
+                    continue
+                dot = normal[0] * n_out[0] + normal[1] * n_out[1] + normal[2] * n_out[2]
+                if dot < 0.92:
+                    continue
+                out_coord = pnt.X() * n_out[0] + pnt.Y() * n_out[1] + pnt.Z() * n_out[2]
+                if out_coord < min_valid_coord:
+                    continue
+                if best_outward_coord is None or out_coord > best_outward_coord:
+                    best_outward_coord = out_coord
+        return best_outward_coord
+
+    # Build radial probe stations around all 4 edges of the port opening (strictly inside immediate bezel zone)
+    fracs = (0.15, 0.35, 0.5, 0.65, 0.85)
+    offsets = (0.35, 0.65, 0.95, 1.25, 1.55, 1.85, 2.15)
+    hits_signed_recess: list[float] = []
+    front_out = front * (1.0 if direction in ("east", "north") else -1.0)
+
+    def _sample_station(coord_fn) -> None:
+        for off in offsets:
+            u, v = coord_fn(off)
+            res = _probe_point(u, v)
+            if res is not None:
+                hits_signed_recess.append(res - front_out)
+                return
+
+    for f in fracs:
+        u = u0 + (u1 - u0) * f
+        v = v0 + (v1 - v0) * f
+        _sample_station(lambda off, _u=u: (_u, v1 + off))  # top margin
+        _sample_station(lambda off, _u=u: (_u, v0 - off))  # bottom margin
+        _sample_station(lambda off, _v=v: (u0 - off, _v))  # left margin
+        _sample_station(lambda off, _v=v: (u1 + off, _v))  # right margin
+
+    if not hits_signed_recess:
+        return None
+    hits_signed_recess.sort()
+    n = len(hits_signed_recess)
+    mid = hits_signed_recess[n // 2] if (n % 2 == 1) else 0.5 * (hits_signed_recess[n // 2 - 1] + hits_signed_recess[n // 2])
+    return round(float(mid), 4)
 
 
 def verify_assembly(
@@ -278,6 +415,21 @@ def verify_assembly(
     enc_ymax = max(b["ymax"] for b in all_bbs)
     enc_zmin = min(b["zmin"] for b in all_bbs)
     enc_zmax = max(b["zmax"] for b in all_bbs)
+    enc_bounds = {
+        "xmin": enc_xmin,
+        "xmax": enc_xmax,
+        "ymin": enc_ymin,
+        "ymax": enc_ymax,
+        "zmin": enc_zmin,
+        "zmax": enc_zmax,
+    }
+
+    # Build reusable OCCT B-Rep ray-face intersectors for exact local panel recess measurements
+    enc_intersectors: list[IntCurvesFace_ShapeIntersector] = []
+    for eshp in enclosure_solids.values():
+        inter = IntCurvesFace_ShapeIntersector()
+        inter.Load(eshp.wrapped, 1e-4)
+        enc_intersectors.append(inter)
 
     port_map = {p["id"]: p for p in contract.get("ports", [])}
     ir_ports_by_id = {p["port_id"]: p for p in (ir.get("ports", []) if ir else [])}
@@ -344,37 +496,85 @@ def verify_assembly(
             )
             continue
 
-        # Sweep connector mating profile outward past the outer enclosure wall
-        # Inset by 0.05 mm inside nominal body envelope to avoid grazing tolerances while ensuring full mating aperture
+        # Sweep connector mating profile outward past the outer enclosure wall.
+        # Clamp lo/hi with min/max so protruding connectors (e.g. thin sheet metal) never invert box dimensions.
         ins = 0.05
         if direction == "east":
-            corridor = make_box(bb["xmax"], enc_xmax + 8.0, bb["ymin"] + ins, bb["ymax"] - ins, bb["zmin"] + ins, bb["zmax"] - ins)
+            corridor = make_box(
+                min(bb["xmax"], enc_xmax),
+                max(bb["xmax"], enc_xmax) + 8.0,
+                bb["ymin"] + ins,
+                bb["ymax"] - ins,
+                bb["zmin"] + ins,
+                bb["zmax"] - ins,
+            )
         elif direction == "west":
-            corridor = make_box(enc_xmin - 8.0, bb["xmin"], bb["ymin"] + ins, bb["ymax"] - ins, bb["zmin"] + ins, bb["zmax"] - ins)
+            corridor = make_box(
+                min(bb["xmin"], enc_xmin) - 8.0,
+                max(bb["xmin"], enc_xmin),
+                bb["ymin"] + ins,
+                bb["ymax"] - ins,
+                bb["zmin"] + ins,
+                bb["zmax"] - ins,
+            )
         elif direction == "south":
-            corridor = make_box(bb["xmin"] + ins, bb["xmax"] - ins, enc_ymin - 8.0, bb["ymin"], bb["zmin"] + ins, bb["zmax"] - ins)
+            corridor = make_box(
+                bb["xmin"] + ins,
+                bb["xmax"] - ins,
+                min(bb["ymin"], enc_ymin) - 8.0,
+                max(bb["ymin"], enc_ymin),
+                bb["zmin"] + ins,
+                bb["zmax"] - ins,
+            )
         elif direction == "north":
-            corridor = make_box(bb["xmin"] + ins, bb["xmax"] - ins, bb["ymax"], enc_ymax + 8.0, bb["zmin"] + ins, bb["zmax"] - ins)
+            corridor = make_box(
+                bb["xmin"] + ins,
+                bb["xmax"] - ins,
+                min(bb["ymax"], enc_ymax),
+                max(bb["ymax"], enc_ymax) + 8.0,
+                bb["zmin"] + ins,
+                bb["zmax"] - ins,
+            )
         elif direction == "top":
             # Only verify top access corridor for exposed headers/ribbons (if no IR, check big headers >= 10mm)
             if ir is None and max(bb["xmax"] - bb["xmin"], bb["ymax"] - bb["ymin"]) < 10.0:
                 continue
-            corridor = make_box(bb["xmin"] + ins, bb["xmax"] - ins, bb["ymin"] + ins, bb["ymax"] - ins, bb["zmax"], enc_zmax + 8.0)
+            corridor = make_box(
+                bb["xmin"] + ins,
+                bb["xmax"] - ins,
+                bb["ymin"] + ins,
+                bb["ymax"] - ins,
+                min(bb["zmax"], enc_zmax),
+                max(bb["zmax"], enc_zmax) + 8.0,
+            )
         else:
-            corridor = make_box(bb["xmin"] + ins, bb["xmax"] - ins, bb["ymin"] + ins, bb["ymax"] - ins, enc_zmin - 8.0, bb["zmin"])
+            corridor = make_box(
+                bb["xmin"] + ins,
+                bb["xmax"] - ins,
+                bb["ymin"] + ins,
+                bb["ymax"] - ins,
+                min(bb["zmin"], enc_zmin) - 8.0,
+                max(bb["zmin"], enc_zmin),
+            )
 
         blocked_vol = sum(brep_intersection_volume_mm3(corridor, eshp) for eshp in enclosure_solids.values())
         min_clr = min(brep_min_distance_mm(corridor, eshp) for eshp in enclosure_solids.values())
-        port_rows.append(
-            {
-                "port_id": pid,
-                "direction": direction,
-                "style": style,
-                "measured_clearance_mm": min_clr,
-                "corridor_blocked_mm3": round(blocked_vol, 5),
-                "passed": blocked_vol == 0.0 and min_clr >= 0.15,
-            }
-        )
+        row: dict[str, Any] = {
+            "port_id": pid,
+            "direction": direction,
+            "style": style,
+            "measured_clearance_mm": min_clr,
+            "corridor_blocked_mm3": round(blocked_vol, 5),
+        }
+        port_ok = blocked_vol == 0.0 and min_clr >= 0.15
+        if p.get("category") in ("shielded_io", "card_slot") and direction in ("east", "west", "south", "north"):
+            recess_mm = _measure_port_recess_depth_mm(enc_intersectors, direction, bb, enc_bounds)
+            recess_ok = recess_mm is not None and RECESS_MIN_MM <= recess_mm <= RECESS_MAX_MM
+            row["recess_depth_mm"] = recess_mm
+            row["recess_passed"] = recess_ok
+            port_ok = port_ok and recess_ok
+        row["passed"] = port_ok
+        port_rows.append(row)
     ports_passed = all(r["passed"] for r in port_rows)
 
     # 5. RF Keepout Verification (metallic enclosures: CNC aluminum / Sheet metal)
@@ -435,6 +635,7 @@ def verify_assembly(
         },
         "port_clearances": {
             "passed": ports_passed,
+            "recess_limit_mm": [RECESS_MIN_MM, RECESS_MAX_MM],
             "ports": port_rows,
         },
         "rf_keepout": {

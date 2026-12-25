@@ -49,7 +49,8 @@ def test_rpi5_sheet_metal_positive_e2e(rpi5_contract, tmp_path):
     layer_names = {layer.dxf.name for layer in base_dxf.layers}
     assert {"CUT_OUTER", "CUT_INNER", "BEND_UP", "ANNOTATIONS"}.issubset(layer_names)
     bend_lines = [e for e in base_dxf.modelspace() if e.dxf.layer == "BEND_UP"]
-    assert len(bend_lines) == 4
+    # >= 4 bends: 4 base walls, or more when a recessed card_slot uses a flush inset bezel tab.
+    assert len(bend_lines) >= 4
     texts = [e.dxf.text for e in base_dxf.modelspace() if e.dxftype() == "TEXT"]
     assert any("UP 90.0deg" in t and "K=0.42" in t for t in texts)
 

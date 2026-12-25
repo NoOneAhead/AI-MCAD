@@ -25,6 +25,7 @@ from ..geometry import (
     make_box,
     make_cylinder,
     make_rounded_box,
+    plan_flush_bezel_groups,
     solid_bbox_mm,
     solid_volume_mm3,
 )
@@ -107,6 +108,80 @@ def _make_45deg_countersink_cone(x: float, y: float, z_outer_top: float, r_outer
     return cone
 
 
+def _make_print3d_bezel_pocket(
+    direction: str,
+    outer_coord: float,
+    panel_coord: float,
+    s0: float,
+    s1: float,
+    z_lo: float,
+    z_hi: float,
+    *,
+    chamfer_top: bool = True,
+) -> cq.Solid:
+    """Create a support-free outer stepped I/O bezel pocket cutter.
+
+    Uses a <=44° outward ramp at z_hi when chamfer_top=True so FDM bottom-shell printing
+    (+Z up) remains strictly overhang-free (0.000 mm² overhang).
+    """
+    depth = abs(outer_coord - panel_coord)
+    ramp_dz = depth + 0.08  # slightly flatter than 45° to absorb tessellation tolerances
+
+    if direction in ("east", "west"):
+        sign = 1.0 if direction == "east" else -1.0
+        x_ext = outer_coord + sign * 1.0
+        if chamfer_top:
+            pts = [
+                (x_ext, z_lo),
+                (panel_coord, z_lo),
+                (panel_coord, z_hi),
+                (outer_coord, z_hi + ramp_dz),
+                (x_ext, z_hi + ramp_dz),
+            ]
+        else:
+            pts = [
+                (x_ext, z_lo),
+                (panel_coord, z_lo),
+                (panel_coord, z_hi),
+                (x_ext, z_hi),
+            ]
+        wp = (
+            cq.Workplane("XZ")
+            .workplane(offset=-s1)
+            .polyline(pts)
+            .close()
+            .extrude(s1 - s0)
+        )
+        return wp.solids().val()
+
+    # north / south
+    sign = 1.0 if direction == "north" else -1.0
+    y_ext = outer_coord + sign * 1.0
+    if chamfer_top:
+        pts = [
+            (y_ext, z_lo),
+            (panel_coord, z_lo),
+            (panel_coord, z_hi),
+            (outer_coord, z_hi + ramp_dz),
+            (y_ext, z_hi + ramp_dz),
+        ]
+    else:
+        pts = [
+            (y_ext, z_lo),
+            (panel_coord, z_lo),
+            (panel_coord, z_hi),
+            (y_ext, z_hi),
+        ]
+    wp = (
+        cq.Workplane("YZ")
+        .workplane(offset=s0)
+        .polyline(pts)
+        .close()
+        .extrude(s1 - s0)
+    )
+    return wp.solids().val()
+
+
 def build_print3d_enclosure(
     contract: dict[str, Any],
     ir: dict[str, Any],
@@ -150,12 +225,13 @@ def build_print3d_enclosure(
     lip_step = max(1.25, (wall - lip_gap) / 2.0)
     lip_in_x0, lip_in_x1 = out_x0 + lip_step, out_x1 - lip_step
     lip_in_y0, lip_in_y1 = out_y0 + lip_step, out_y1 - lip_step
+    r_lip = max(1.0, r_out - lip_step)  # concentric corner radius keeps uniform lip_step thickness
 
     bot_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, out_z0, split_z + lip_h, r_out)
     bot_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, in_z0, split_z + lip_h + 1.0, r_in)
     # Cut inner lip pocket on bottom shell from split_z up to split_z + lip_h + 1
     bot_lip_pocket = make_rounded_box(
-        lip_in_x0, lip_in_x1, lip_in_y0, lip_in_y1, split_z, split_z + lip_h + 1.0, max(1.0, r_in + 0.3)
+        lip_in_x0, lip_in_x1, lip_in_y0, lip_in_y1, split_z, split_z + lip_h + 1.0, r_lip
     )
     bot_solid = bot_outer.cut(bot_cavity).cut(bot_lip_pocket)
 
@@ -181,7 +257,7 @@ def build_print3d_enclosure(
     skirt_out_x0, skirt_out_x1 = lip_in_x0 + lip_gap, lip_in_x1 - lip_gap
     skirt_out_y0, skirt_out_y1 = lip_in_y0 + lip_gap, lip_in_y1 - lip_gap
     top_skirt = make_rounded_box(
-        skirt_out_x0, skirt_out_x1, skirt_out_y0, skirt_out_y1, split_z + 0.15, out_z1 - roof_t + 0.5, max(1.0, r_in + 0.2)
+        skirt_out_x0, skirt_out_x1, skirt_out_y0, skirt_out_y1, split_z + 0.15, out_z1 - roof_t + 0.5, max(1.0, r_lip - lip_gap)
     )
     # 45° chamfer transition on the top shell outer step so inverted printing has strictly <= 45° slope
     # around all four walls AND rounded corners (0.000 mm² overhang).
@@ -304,7 +380,8 @@ def build_print3d_enclosure(
         elif direction == "south":
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             z0 = max(in_z0 + 1.3, bb["zmin"] - 0.4)
-            z1 = max(split_z + 0.4, bb["zmax"] + clr)  # open to split_z -> zero bridge in bottom shell!
+            # Clear the top shell's interlock skirt and 45° outer chamfer step so plugs see a full window.
+            z1 = min(in_z1 - 0.5, max(z_step_lo + step_w + 0.15, bb["zmax"] + clr + 1.2))
             cut_bot = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, z0, split_z + lip_h + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
             cut_top = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, z1)
@@ -314,7 +391,7 @@ def build_print3d_enclosure(
         elif direction == "north":
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             z0 = max(in_z0 + 1.3, bb["zmin"] - 0.4)
-            z1 = max(split_z + 0.4, bb["zmax"] + clr)
+            z1 = min(in_z1 - 0.5, max(z_step_lo + step_w + 0.15, bb["zmax"] + clr + 1.2))
             cut_bot = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, z0, split_z + lip_h + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
             cut_top = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, z1)
@@ -350,10 +427,10 @@ def build_print3d_enclosure(
         elif direction == "top":
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             y0, y1 = bb["ymin"] - clr, bb["ymax"] + clr
-            x0 = max(in_x0 + 1.6, x0)
-            x1 = min(in_x1 - 1.6, x1)
-            y0 = max(in_y0 + 1.6, y0)
-            y1 = min(in_y1 - 1.6, y1)
+            x0 = max(in_x0 + 0.25, x0)
+            x1 = min(in_x1 - 0.25, x1)
+            y0 = max(in_y0 + 0.25, y0)
+            y1 = min(in_y1 - 0.25, y1)
             # Never gouge adjacent mounting screw pillars (prevents thin boss walls & flat overhangs)
             for mh in contract.get("mounting_holes", []):
                 hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
@@ -395,6 +472,71 @@ def build_print3d_enclosure(
             port_records.append(
                 {"port_id": pid, "direction": "top", "opening_x": [round(x0, 3), round(x1, 3)], "opening_y": [round(y0, 3), round(y1, 3)]}
             )
+
+    # --- 3b. DYNAMIC STEPPED OUTER I/O BEZEL POCKETS (SUPPORT-FREE, FLUSH ACCESS) ---
+    min_wall_req = float((ir.get("dfm_policy") or {}).get("min_wall_thickness_mm", 1.2))
+    outer_bounds = {"east": out_x1, "west": out_x0, "south": out_y0, "north": out_y1}
+    inner_bounds = {"east": in_x1, "west": in_x0, "south": in_y0, "north": in_y1}
+    bezel_groups = plan_flush_bezel_groups(
+        contract,
+        ir,
+        outer_bounds,
+        inner_bounds,
+        trigger_recess_mm=1.0,
+        target_recess_mm=0.6,
+        min_wall_keep_mm=min_wall_req + 0.1,
+        side_margin_mm=1.8,
+        merge_gap_mm=3.0,
+    )
+    bezel_records: list[dict[str, Any]] = []
+    for grp in bezel_groups:
+        direction = grp["direction"]
+        panel_coord = float(grp["panel_coord"])
+        outer_coord = float(grp["outer_coord"])
+        depth = float(grp["pocket_depth_mm"])
+        if direction in ("east", "west"):
+            s0 = max(out_y0 + r_out + 0.1, float(grp["span"][0]))
+            s1 = min(out_y1 - r_out - 0.1, float(grp["span"][1]))
+        else:
+            s0 = max(out_x0 + r_out + 0.1, float(grp["span"][0]))
+            s1 = min(out_x1 - r_out - 0.1, float(grp["span"][1]))
+        if s1 - s0 < 2.0:
+            continue
+
+        gz0, gz1 = float(grp["z_span"][0]), float(grp["z_span"][1])
+        if grp["side_mount"] == "bottom":
+            # Low bottom-side card slot pocket stays inside bottom_shell with a <=44° self-supporting top ramp.
+            z_p_lo = max(out_z0 + 1.0, gz0 - 2.2)
+            z_p_hi = min(split_z, gz1 + 0.85)
+            pocket_bot = _make_print3d_bezel_pocket(direction, outer_coord, panel_coord, s0, s1, z_p_lo, z_p_hi, chamfer_top=True)
+            bot_solid = bot_solid.cut(pocket_bot)
+            z_rec = [round(z_p_lo, 3), round(z_p_hi, 3)]
+        else:
+            # Top-side I/O bezel spans split_z cleanly: open-top on bottom_shell, chamfered ceiling on top_shell.
+            z_p_lo = max(out_z0 + 1.0, gz0 - 1.9)
+            z_open_top = max(z_step_lo + step_w + 0.15, gz1 + 1.85)
+            z_p_hi = min(in_z1 - 0.5, z_open_top + 1.5)
+            pocket_bot = _make_print3d_bezel_pocket(
+                direction, outer_coord, panel_coord, s0, s1, z_p_lo, split_z + lip_h + 2.0, chamfer_top=False
+            )
+            bot_solid = bot_solid.cut(pocket_bot)
+            if z_p_hi > split_z:
+                pocket_top = _make_print3d_bezel_pocket(
+                    direction, outer_coord, panel_coord, s0, s1, split_z - 1.0, z_p_hi, chamfer_top=True
+                )
+                top_solid = top_solid.cut(pocket_top)
+            z_rec = [round(z_p_lo, 3), round(z_p_hi, 3)]
+
+        bezel_records.append(
+            {
+                "direction": direction,
+                "port_ids": grp["port_ids"],
+                "panel_coord_mm": panel_coord,
+                "pocket_depth_mm": depth,
+                "span_mm": [round(s0, 3), round(s1, 3)],
+                "z_mm": z_rec,
+            }
+        )
 
     # --- 4. TOP VENTILATION GRILLE ---
     vent_cfg = (ir.get("features") or {}).get("vent_grille") or {}
@@ -481,6 +623,7 @@ def build_print3d_enclosure(
             "top_bbox_mm": solid_bbox_mm(top_solid),
             "vent_slots_count": vent_slots_built,
             "ports_processed": len(port_records),
+            "flush_bezel_pockets": bezel_records,
         },
         "ports": port_records,
         "dfm": dfm_combined,

@@ -26,6 +26,7 @@ from ..geometry import (
     make_box,
     make_cylinder,
     make_rounded_box,
+    plan_flush_bezel_groups,
     solid_bbox_mm,
     solid_volume_mm3,
 )
@@ -59,6 +60,32 @@ def _make_cnc_open_side_cutout(
     if wall_side == "south":
         return make_box(span_lo, span_hi, wall_outer - 2.0, wall_inner + 0.5, z_lo, z_hi)
     return make_box(span_lo, span_hi, wall_inner - 0.5, wall_outer + 2.0, z_lo, z_hi)
+
+
+def _make_cnc_bezel_pocket(
+    direction: str,
+    outer_coord: float,
+    panel_coord: float,
+    s0: float,
+    s1: float,
+    z_lo: float,
+    z_hi: float,
+    corner_r: float,
+) -> cq.Solid:
+    """Create a 3-axis machinable outer stepped I/O bezel pocket cutter with R >= corner_r fillets.
+
+    Extends outward past outer_coord by > 2*r so the rounded back corners span the flat floor [s0, s1]
+    and exit cleanly onto the outer wall with zero sharp concave vertical edges.
+    """
+    r = max(1.6, corner_r)
+    ext = 2.0 * r + 2.0
+    if direction == "east":
+        return make_rounded_box(panel_coord, panel_coord + ext, s0 - r, s1 + r, z_lo, z_hi, r)
+    if direction == "west":
+        return make_rounded_box(panel_coord - ext, panel_coord, s0 - r, s1 + r, z_lo, z_hi, r)
+    if direction == "south":
+        return make_rounded_box(s0 - r, s1 + r, panel_coord - ext, panel_coord, z_lo, z_hi, r)
+    return make_rounded_box(s0 - r, s1 + r, panel_coord, panel_coord + ext, z_lo, z_hi, r)
 
 
 def _fillet_concave_vertical_edges(shape: cq.Solid, radius: float) -> cq.Solid:
@@ -403,10 +430,10 @@ def build_cnc_enclosure(
 
         if direction == "top":
             # Extra corner clearance so rounded R >= 1.8 mm endmill corners never clip rectangular header corridor
-            x0 = max(in_x0 + 1.5, bb["xmin"] - max(clr, 1.4))
-            x1 = min(in_x1 - 1.5, bb["xmax"] + max(clr, 1.4))
-            y0 = max(in_y0 + 1.0, bb["ymin"] - max(clr, 1.0))
-            y1 = min(in_y1 - 0.9, bb["ymax"] + max(clr, 1.0))
+            x0 = max(in_x0 + 0.4, bb["xmin"] - max(clr, 1.4))
+            x1 = min(in_x1 - 0.4, bb["xmax"] + max(clr, 1.4))
+            y0 = max(in_y0 + 0.4, bb["ymin"] - max(clr, 1.0))
+            y1 = min(in_y1 - 0.4, bb["ymax"] + max(clr, 1.0))
             # Keep safe >= 1.4 mm wall around M2.5 screw through-bores (radius 1.4 mm) on top roof
             for mh in contract.get("mounting_holes", []):
                 hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
@@ -550,6 +577,70 @@ def build_cnc_enclosure(
 
     bot_solid = _fillet_concave_vertical_edges(bot_solid, min_r)
 
+    # --- 3b. DYNAMIC STEPPED OUTER I/O BEZEL POCKETS (3-AXIS, R >= min_r, ZERO UNDERCUTS) ---
+    min_wall_req = float((ir.get("dfm_policy") or {}).get("min_wall_thickness_mm", 1.5))
+    bezel_groups = plan_flush_bezel_groups(
+        contract,
+        ir,
+        {"east": out_x1, "west": out_x0, "south": out_y0, "north": out_y1},
+        {"east": in_x1, "west": in_x0, "south": in_y0, "north": in_y1},
+        trigger_recess_mm=1.0,
+        target_recess_mm=0.6,
+        min_wall_keep_mm=min_wall_req + 0.02,
+        side_margin_mm=1.8,
+        merge_gap_mm=3.0,
+    )
+    bezel_records: list[dict[str, Any]] = []
+    for grp in bezel_groups:
+        direction = grp["direction"]
+        panel_coord = float(grp["panel_coord"])
+        outer_coord = float(grp["outer_coord"])
+        if direction in ("east", "west"):
+            lim_lo, lim_hi = out_y0 + r_out + min_r + 0.1, out_y1 - r_out - min_r - 0.1
+        else:
+            lim_lo, lim_hi = out_x0 + r_out + min_r + 0.1, out_x1 - r_out - min_r - 0.1
+        s0 = max(lim_lo, float(grp["span"][0]))
+        s1 = min(lim_hi, float(grp["span"][1]))
+        if s1 - s0 < 2.0:
+            continue
+
+        gz0, gz1 = float(grp["z_span"][0]), float(grp["z_span"][1])
+        if grp["side_mount"] == "bottom":
+            # Open-top pocket on bottom baseplate (+Z setup) + shallow open-bottom relief on top armor (-Z setup).
+            z_bot_lo = max(out_z0 + 1.2, gz0 - 1.6)
+            bot_pocket = _make_cnc_bezel_pocket(direction, outer_coord, panel_coord, s0, s1, z_bot_lo, bot_rim_z + 1.0, min_r)
+            bot_solid = bot_solid.cut(bot_pocket)
+            z_top_hi = min(in_z1 - 0.5, max(split_z + 0.8, gz1 + 1.8))
+            if z_top_hi > split_z:
+                top_pocket = _make_cnc_bezel_pocket(direction, outer_coord, panel_coord, s0, s1, split_z - 1.0, z_top_hi, min_r)
+                top_solid = top_solid.cut(top_pocket)
+            z_rec = [round(z_bot_lo, 3), round(z_top_hi, 3)]
+        else:
+            # Open-bottom pocket on top armor (-Z setup) + matching open-top relief bay on bottom baseplate (+Z setup).
+            z_top_hi = min(in_z1 - 0.5, gz1 + 2.6)
+            top_pocket = _make_cnc_bezel_pocket(direction, outer_coord, panel_coord, s0, s1, split_z - 1.0, z_top_hi, min_r)
+            top_solid = top_solid.cut(top_pocket)
+            z_bot_lo = max(out_z0 + 1.2, gz0 - 2.0)
+            if bot_rim_z > z_bot_lo:
+                bot_pocket = _make_cnc_bezel_pocket(direction, outer_coord, panel_coord, s0, s1, z_bot_lo, bot_rim_z + 1.0, min_r)
+                bot_solid = bot_solid.cut(bot_pocket)
+            z_rec = [round(z_bot_lo, 3), round(z_top_hi, 3)]
+
+        bezel_records.append(
+            {
+                "direction": direction,
+                "port_ids": grp["port_ids"],
+                "panel_coord_mm": panel_coord,
+                "pocket_depth_mm": grp["pocket_depth_mm"],
+                "span_mm": [round(s0, 3), round(s1, 3)],
+                "z_mm": z_rec,
+            }
+        )
+
+    if bezel_records:
+        top_solid = _fillet_concave_vertical_edges(top_solid, min_r)
+        bot_solid = _fillet_concave_vertical_edges(bot_solid, min_r)
+
     # --- 4. REAL 3-AXIS CNC DFM AUDIT ---
     policy = ir.get("dfm_policy") or {}
     dfm_top = audit_cnc_shape(top_solid, part_name="cnc_top_armor", policy=policy)
@@ -628,6 +719,7 @@ def build_cnc_enclosure(
             "heatsink_fin_channels": fin_count,
             "thermal_bosses": thermal_records,
             "rf_windows": rf_records,
+            "flush_bezel_pockets": bezel_records,
         },
         "ports": port_records,
         "drawings": drawings_meta,

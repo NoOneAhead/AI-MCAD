@@ -29,6 +29,21 @@ def test_all_three_processes_zero_interference_positive(rpi5_contract):
         assert ver["mounting_coaxiality"]["passed"] is True
         assert ver["mounting_coaxiality"]["max_eccentricity_mm"] <= 0.01
         assert ver["port_clearances"]["passed"] is True
+        assert ver["port_clearances"]["recess_limit_mm"] == [-1.5, 1.2]
+        external_ports = [
+            p for p in ver["port_clearances"]["ports"]
+            if "recess_depth_mm" in p
+        ]
+        # All 7 RPi5 shielded_io & card_slot ports must be measured and flush within [-1.5, 1.2] mm.
+        assert {p["port_id"] for p in external_ports} == {
+            "J_ETH", "J_USB2", "J_USB3", "J_USBC", "J_HDMI0", "J_HDMI1", "J_SD"
+        }
+        for ep in external_ports:
+            assert ep["recess_depth_mm"] is not None, f"{proc} {ep['port_id']} missing recess_depth_mm"
+            assert -1.5 <= ep["recess_depth_mm"] <= 1.2, (
+                f"{proc} {ep['port_id']} recess_depth_mm={ep['recess_depth_mm']} out of [-1.5, 1.2]"
+            )
+            assert ep["recess_passed"] is True
         internal_ports = {
             p["port_id"]: p
             for p in ver["port_clearances"]["ports"]
@@ -119,3 +134,32 @@ def test_assembly_verifier_catches_internal_harness_plug_blockage_negative(rpi5_
     assert fan_row["style"] == "internal_clearance"
     assert fan_row["passed"] is False
     assert fan_row["corridor_blocked_mm3"] > 10.0
+
+
+def test_assembly_verifier_catches_deeply_recessed_port_negative(rpi5_contract):
+    ir = propose_enclosure_ir(rpi5_contract, "fdm_3d_print")
+    res = build_print3d_enclosure(rpi5_contract, ir)
+    j_eth = next(p for p in rpi5_contract["ports"] if p["id"] == "J_ETH")
+    bb = j_eth["bbox_mm"]
+    enc_xmax = res["metrics"]["bottom_bbox_mm"]["xmax"]
+    split_z = float(ir["enclosure"]["split_z_mm"])
+    lip_h = float(ir["enclosure"].get("interlock_lip_height_mm", 1.2))
+    # Thicken the outer East wall around J_ETH by +2.4 mm while keeping its cutout clear:
+    # 0 PCB collision, 0 self collision, 0 corridor blockage, yet J_ETH sits > 3.0 mm deep (> 1.2 mm gate!).
+    pad_bot = make_box(enc_xmax - 0.1, enc_xmax + 2.4, bb["ymin"] - 3.0, bb["ymax"] + 3.0, 0.2, split_z - 0.1)
+    pad_top = make_box(enc_xmax - 0.1, enc_xmax + 2.4, bb["ymin"] - 3.0, bb["ymax"] + 3.0, split_z + lip_h + 0.2, bb["zmax"] + 3.0)
+    eth_hole = make_box(enc_xmax - 0.5, enc_xmax + 3.0, bb["ymin"] - 0.65, bb["ymax"] + 0.65, bb["zmin"] - 0.4, bb["zmax"] + 0.65)
+    bad_solids = {
+        "bottom_shell": res["solids"]["bottom_shell"].fuse(pad_bot).cut(eth_hole),
+        "top_shell": res["solids"]["top_shell"].fuse(pad_top).cut(eth_hole),
+    }
+    ver = verify_assembly(rpi5_contract, bad_solids, ir=ir, companion_step_path="")
+    assert ver["interference_volume_mm3"] == 0.0
+    assert ver["self_interference_volume_mm3"] == 0.0
+    eth_row = next(r for r in ver["port_clearances"]["ports"] if r["port_id"] == "J_ETH")
+    assert eth_row["corridor_blocked_mm3"] == 0.0
+    assert eth_row["recess_depth_mm"] is not None and eth_row["recess_depth_mm"] > 2.5
+    assert eth_row["recess_passed"] is False
+    assert eth_row["passed"] is False
+    assert ver["port_clearances"]["passed"] is False
+    assert ver["passed"] is False

@@ -161,6 +161,139 @@ def build_pcb_brep(contract: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def plan_flush_bezel_groups(
+    contract: dict[str, Any],
+    ir: dict[str, Any],
+    outer_bounds: dict[str, float],
+    inner_bounds: dict[str, float],
+    *,
+    trigger_recess_mm: float = 1.0,
+    target_recess_mm: float = 0.6,
+    min_wall_keep_mm: float = 1.2,
+    side_margin_mm: float = 1.8,
+    merge_gap_mm: float = 3.0,
+    categories: tuple[str, ...] = ("shielded_io", "card_slot"),
+) -> list[dict[str, Any]]:
+    """Dynamically group recessed external ports needing outer flush bezel pockets or inset tabs.
+
+    Board- and refdes-agnostic: inspects only contract port category, direction, side, and bbox.
+    """
+    port_map = {p["id"]: p for p in contract.get("ports", [])}
+    candidates_by_dir: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
+
+    for pir in ir.get("ports", []):
+        pid = pir["port_id"]
+        if pid not in port_map:
+            continue
+        style = pir.get("style", "cutout")
+        if style in ("internal_clearance", "cantilever_button", "viewport"):
+            continue
+        p = port_map[pid]
+        direction = pir["direction"]
+        if direction not in candidates_by_dir or p["category"] not in categories:
+            continue
+
+        bb = p["bbox_mm"]
+        clr = float(pir.get("clearance_mm", 0.8))
+        sign = 1.0 if direction in ("east", "north") else -1.0
+        if direction == "east":
+            front = float(bb["xmax"])
+            s0, s1 = float(bb["ymin"]) - clr, float(bb["ymax"]) + clr
+        elif direction == "west":
+            front = float(bb["xmin"])
+            s0, s1 = float(bb["ymin"]) - clr, float(bb["ymax"]) + clr
+        elif direction == "north":
+            front = float(bb["ymax"])
+            s0, s1 = float(bb["xmin"]) - clr, float(bb["xmax"]) + clr
+        else:
+            front = float(bb["ymin"])
+            s0, s1 = float(bb["xmin"]) - clr, float(bb["xmax"]) + clr
+
+        recess = sign * (outer_bounds[direction] - front)
+        if recess <= trigger_recess_mm + 1e-6:
+            continue
+
+        candidates_by_dir[direction].append(
+            {
+                "port_id": pid,
+                "side_mount": p["side"],
+                "front": front,
+                "sign": sign,
+                "s0": s0,
+                "s1": s1,
+                "z0": float(bb["zmin"]),
+                "z1": float(bb["zmax"]),
+            }
+        )
+
+    groups: list[dict[str, Any]] = []
+    for direction, items in candidates_by_dir.items():
+        if not items:
+            continue
+        items.sort(key=lambda d: (d["side_mount"], d["s0"]))
+        sign = items[0]["sign"]
+
+        # Group nearby ports on the same wall & mounting face whose bezel envelopes meet
+        buckets: list[list[dict[str, Any]]] = []
+        for item in items:
+            placed = False
+            for b in buckets:
+                if b[0]["side_mount"] != item["side_mount"]:
+                    continue
+                b_s0 = min(x["s0"] for x in b) - side_margin_mm
+                b_s1 = max(x["s1"] for x in b) + side_margin_mm
+                b_z0 = min(x["z0"] for x in b)
+                b_z1 = max(x["z1"] for x in b)
+                s_close = not (item["s1"] + side_margin_mm + merge_gap_mm < b_s0 or item["s0"] - side_margin_mm - merge_gap_mm > b_s1)
+                z_close = not (item["z1"] + 3.0 < b_z0 or item["z0"] - 3.0 > b_z1)
+                if s_close and z_close:
+                    b.append(item)
+                    placed = True
+                    break
+            if not placed:
+                buckets.append([item])
+
+        for b in buckets:
+            # Target the most-inward front face in the group so every port clears recess target,
+            # while avoiding excessive protrusion (> 1.0 mm) on any co-grouped port.
+            front_in = min(x["front"] for x in b) if sign > 0 else max(x["front"] for x in b)
+            front_out = max(x["front"] for x in b) if sign > 0 else min(x["front"] for x in b)
+            desired = front_in + sign * target_recess_mm
+            min_safe_protrude = front_out - sign * 1.0
+            if sign > 0:
+                desired = max(desired, min_safe_protrude)
+                min_wall_coord = inner_bounds[direction] + min_wall_keep_mm
+                panel_coord = min(outer_bounds[direction], max(desired, min_wall_coord))
+            else:
+                desired = min(desired, min_safe_protrude)
+                min_wall_coord = inner_bounds[direction] - min_wall_keep_mm
+                panel_coord = max(outer_bounds[direction], min(desired, min_wall_coord))
+
+            pocket_depth = sign * (outer_bounds[direction] - panel_coord)
+            if pocket_depth < 0.15:
+                continue
+
+            raw_s0 = min(x["s0"] for x in b)
+            raw_s1 = max(x["s1"] for x in b)
+            groups.append(
+                {
+                    "direction": direction,
+                    "side_mount": b[0]["side_mount"],
+                    "port_ids": [x["port_id"] for x in b],
+                    "port_span": [raw_s0, raw_s1],
+                    "span": [raw_s0 - side_margin_mm, raw_s1 + side_margin_mm],
+                    "z_span": [min(x["z0"] for x in b), max(x["z1"] for x in b)],
+                    "front_coord": front_in,
+                    "outer_coord": outer_bounds[direction],
+                    "inner_coord": inner_bounds[direction],
+                    "panel_coord": round(panel_coord, 4),
+                    "pocket_depth_mm": round(pocket_depth, 4),
+                    "sign": sign,
+                }
+            )
+    return groups
+
+
 def _extract_hlr_segments(
     shape: cq.Shape,
     view_dir: tuple[float, float, float],

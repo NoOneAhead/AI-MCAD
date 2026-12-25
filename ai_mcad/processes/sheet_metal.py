@@ -26,6 +26,7 @@ from ..geometry import (
     export_step,
     make_box,
     make_cylinder,
+    plan_flush_bezel_groups,
     solid_bbox_mm,
     solid_volume_mm3,
 )
@@ -97,17 +98,13 @@ def _build_four_flange_tray(
     relief_d: float,
     web_cutouts: list[dict[str, Any]],
     flange_cutouts: dict[str, list[dict[str, Any]]],
+    inset_tabs: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[cq.Solid, dict[str, Any]]:
     """Build BOTH an exact 3D B-Rep folded 4-flange tray AND its synchronized 1:1 K-Factor flat pattern!
 
-    Geometry invariants:
-    - Outer planar box is [x0_out, x1_out] x [y0_out, y1_out]
-    - OSSB = r_i + t
-    - Flat web sits strictly between bend tangent lines:
-        tx0 = x0_out + ossb, tx1 = x1_out - ossb
-        ty0 = y0_out + ossb, ty1 = y1_out - ossb
-    - Corner reliefs cut back into the four corners so adjacent flanges never collide during folding
-    - Every flange has exact flat extension = flange_height - ossb beyond the bend zone of width BA
+    Supports optional local inset bend tabs (`inset_tabs`) per side so recessed I/O port groups
+    can sit flush with a single 1.0 mm sheet bezel while preserving SM-03 hole-to-bend clearance
+    everywhere else on the tray.
     """
     ossb = r_i + t
     ba = bend_allowance_mm(90.0, r_i, t, k_factor)
@@ -118,61 +115,139 @@ def _build_four_flange_tray(
 
     tx0, tx1 = x0_out + ossb, x1_out - ossb
     ty0, ty1 = y0_out + ossb, y1_out - ossb
-
-    # Corner relief notch setback along each flange span so adjacent bent flanges have a clean corner gap
-    corner_setback = max(ossb + 0.2, relief_w * 0.5 + ossb * 0.5)
-    # Specifically: each flange runs along its axis from (tangent_lo + relief_trim) to (tangent_hi - relief_trim)
-    # where relief_trim >= 0 leaves a rectangular relief cutout of width = relief_w and depth = relief_d!
-    # Check flat geometry: at the corner between West flange and South flange, the distance from the
-    # bend tangent intersection (tx0, ty0) to the flange edge is `relief_w / 2` or `0.5 * relief_w`,
-    # giving a crisp corner notch of width >= relief_w and depth = ossb + relief_extra >= r_i + t!
     fx_lo, fx_hi = tx0 + 0.2, tx1 - 0.2
     fy_lo, fy_hi = ty0 + 0.2, ty1 - 0.2
+    tab_gap = max(1.6, relief_w)
+
+    # Plan flange segments per side (main-plane segments interleaved with any inset bezel tabs)
+    side_specs = {
+        "west": ("Y", -1, x0_out, tx0, fy_lo, fy_hi),
+        "east": ("Y", +1, x1_out, tx1, fy_lo, fy_hi),
+        "south": ("X", -1, y0_out, ty0, fx_lo, fx_hi),
+        "north": ("X", +1, y1_out, ty1, fx_lo, fx_hi),
+    }
+    tabs_map = inset_tabs or {}
+    segments_by_side: dict[str, list[dict[str, Any]]] = {}
+    web_notches_2d: list[Polygon] = []
+    web_notches_3d: list[tuple[float, float, float, float]] = []
+
+    for side, (axis, sign, main_out, main_t, span_lo, span_hi) in side_specs.items():
+        stabs = sorted(tabs_map.get(side) or [], key=lambda d: float(d["s0"]))
+        segs: list[dict[str, Any]] = []
+        if not stabs:
+            segs.append(
+                {
+                    "id": f"BEND_{side.upper()}",
+                    "axis": axis,
+                    "sign": sign,
+                    "out_coord": main_out,
+                    "tangent_coord": main_t,
+                    "s0": span_lo,
+                    "s1": span_hi,
+                    "is_tab": False,
+                }
+            )
+        else:
+            cur = span_lo
+            main_idx = 0
+            for tidx, tb in enumerate(stabs):
+                t_s0 = max(span_lo, float(tb["s0"]))
+                t_s1 = min(span_hi, float(tb["s1"]))
+                t_out = float(tb["out_coord"])
+                t_tan = t_out - sign * ossb
+                left_end = t_s0 - tab_gap
+                if left_end - cur >= 5.0:
+                    segs.append(
+                        {
+                            "id": f"BEND_{side.upper()}_{main_idx}",
+                            "axis": axis,
+                            "sign": sign,
+                            "out_coord": main_out,
+                            "tangent_coord": main_t,
+                            "s0": cur,
+                            "s1": left_end,
+                            "is_tab": False,
+                        }
+                    )
+                    main_idx += 1
+                segs.append(
+                    {
+                        "id": f"BEND_{side.upper()}_TAB_{tidx}",
+                        "axis": axis,
+                        "sign": sign,
+                        "out_coord": t_out,
+                        "tangent_coord": t_tan,
+                        "s0": t_s0,
+                        "s1": t_s1,
+                        "is_tab": True,
+                    }
+                )
+                # Carve laser relief notch back from main tangent to inset tab tangent
+                n_s0 = max(ty0 if axis == "Y" else tx0, t_s0 - tab_gap)
+                n_s1 = min(ty1 if axis == "Y" else tx1, t_s1 + tab_gap)
+                if side == "west":
+                    xlo_n, xhi_n = main_t - 0.1, t_tan
+                    web_notches_2d.append(sbox(xlo_n, n_s0, xhi_n, n_s1))
+                    web_notches_3d.append((xlo_n, xhi_n, n_s0, n_s1))
+                elif side == "east":
+                    xlo_n, xhi_n = t_tan, main_t + 0.1
+                    web_notches_2d.append(sbox(xlo_n, n_s0, xhi_n, n_s1))
+                    web_notches_3d.append((xlo_n, xhi_n, n_s0, n_s1))
+                elif side == "south":
+                    ylo_n, yhi_n = main_t - 0.1, t_tan
+                    web_notches_2d.append(sbox(n_s0, ylo_n, n_s1, yhi_n))
+                    web_notches_3d.append((n_s0, n_s1, ylo_n, yhi_n))
+                else:
+                    ylo_n, yhi_n = t_tan, main_t + 0.1
+                    web_notches_2d.append(sbox(n_s0, ylo_n, n_s1, yhi_n))
+                    web_notches_3d.append((n_s0, n_s1, ylo_n, yhi_n))
+                cur = t_s1 + tab_gap
+
+            if span_hi - cur >= 5.0:
+                segs.append(
+                    {
+                        "id": f"BEND_{side.upper()}_{main_idx}",
+                        "axis": axis,
+                        "sign": sign,
+                        "out_coord": main_out,
+                        "tangent_coord": main_t,
+                        "s0": cur,
+                        "s1": span_hi,
+                        "is_tab": False,
+                    }
+                )
+        segments_by_side[side] = segs
 
     # --- 1. 3D OPEN-CASCADE FOLDED B-REP ---
     if fold_direction > 0:
-        # Web bottom at z_web_outer, top at z_web_outer + t; flanges rise to z_web_outer + flange_height
         z_web_lo, z_web_hi = z_web_outer, z_web_outer + t
         z_bend_axis = z_web_outer + ossb
         z_flange_lo, z_flange_hi = z_bend_axis, z_web_outer + flange_height
-        q_z = -1  # bend arc lies in lower quadrant (z <= z_bend_axis) connecting bottom web to vertical wall
+        q_z = -1
     else:
-        # Web top at z_web_outer, bottom at z_web_outer - t; flanges descend to z_web_outer - flange_height
         z_web_lo, z_web_hi = z_web_outer - t, z_web_outer
         z_bend_axis = z_web_outer - ossb
         z_flange_lo, z_flange_hi = z_web_outer - flange_height, z_bend_axis
-        q_z = +1  # bend arc lies in upper quadrant (z >= z_bend_axis)
+        q_z = +1
 
-    # Central flat web
-    web_solid = make_box(tx0, tx1, ty0, ty1, z_web_lo, z_web_hi)
+    solid = make_box(tx0, tx1, ty0, ty1, z_web_lo, z_web_hi)
+    for nx0, nx1, ny0, ny1 in web_notches_3d:
+        solid = solid.cut(make_box(nx0, nx1, ny0, ny1, z_web_lo - 0.5, z_web_hi + 0.5))
 
-    # Four cylindrical bends + four straight vertical flanges
-    # West flange (at x = [x0_out, x0_out + t], bend center at x = tx0)
-    b_west = _make_90deg_bend_arc_solid("Y", (tx0, 0.0, z_bend_axis), fy_lo, fy_hi, r_i, t, -1, q_z)
-    f_west = make_box(x0_out, x0_out + t, fy_lo, fy_hi, z_flange_lo, z_flange_hi)
-
-    # East flange (at x = [x1_out - t, x1_out], bend center at x = tx1)
-    b_east = _make_90deg_bend_arc_solid("Y", (tx1, 0.0, z_bend_axis), fy_lo, fy_hi, r_i, t, +1, q_z)
-    f_east = make_box(x1_out - t, x1_out, fy_lo, fy_hi, z_flange_lo, z_flange_hi)
-
-    # South flange (at y = [y0_out, y0_out + t], bend center at y = ty0)
-    b_south = _make_90deg_bend_arc_solid("X", (0.0, ty0, z_bend_axis), fx_lo, fx_hi, r_i, t, -1, q_z)
-    f_south = make_box(fx_lo, fx_hi, y0_out, y0_out + t, z_flange_lo, z_flange_hi)
-
-    # North flange (at y = [y1_out - t, y1_out], bend center at y = ty1)
-    b_north = _make_90deg_bend_arc_solid("X", (0.0, ty1, z_bend_axis), fx_lo, fx_hi, r_i, t, +1, q_z)
-    f_north = make_box(fx_lo, fx_hi, y1_out - t, y1_out, z_flange_lo, z_flange_hi)
-
-    solid = (
-        web_solid.fuse(b_west)
-        .fuse(f_west)
-        .fuse(b_east)
-        .fuse(f_east)
-        .fuse(b_south)
-        .fuse(f_south)
-        .fuse(b_north)
-        .fuse(f_north)
-    )
+    for side, segs in segments_by_side.items():
+        for seg in segs:
+            ax, sgn = seg["axis"], seg["sign"]
+            out_c, tan_c = seg["out_coord"], seg["tangent_coord"]
+            s0, s1 = seg["s0"], seg["s1"]
+            if ax == "Y":
+                b_arc = _make_90deg_bend_arc_solid("Y", (tan_c, 0.0, z_bend_axis), s0, s1, r_i, t, sgn, q_z)
+                fx0_s, fx1_s = (out_c, out_c + t) if sgn < 0 else (out_c - t, out_c)
+                f_wall = make_box(fx0_s, fx1_s, s0, s1, z_flange_lo, z_flange_hi)
+            else:
+                b_arc = _make_90deg_bend_arc_solid("X", (0.0, tan_c, z_bend_axis), s0, s1, r_i, t, sgn, q_z)
+                fy0_s, fy1_s = (out_c, out_c + t) if sgn < 0 else (out_c - t, out_c)
+                f_wall = make_box(s0, s1, fy0_s, fy1_s, z_flange_lo, z_flange_hi)
+            solid = solid.fuse(b_arc).fuse(f_wall)
 
     # Cut web holes/slots in 3D
     for wc in web_cutouts:
@@ -183,52 +258,91 @@ def _build_four_flange_tray(
             box_c = make_box(wc["x0"], wc["x1"], wc["y0"], wc["y1"], z_web_lo - 1.0, z_web_hi + 1.0)
             solid = solid.cut(box_c)
 
-    # Cut flange cutouts in 3D
+    # Cut flange cutouts in 3D against their owning flange segment plane
+    def _find_owner_seg(side: str, fc_s0: float, fc_s1: float) -> dict[str, Any] | None:
+        mid = 0.5 * (fc_s0 + fc_s1)
+        for seg in segments_by_side[side]:
+            if seg["s0"] - 0.5 <= mid <= seg["s1"] + 0.5:
+                return seg
+        return None
+
+    cutout_owners: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for side, items in flange_cutouts.items():
         for fc in items:
             z0, z1 = fc["z0"], fc["z1"]
-            if side == "west":
-                c3 = make_box(x0_out - 1.0, x0_out + t + 1.0, fc["s0"], fc["s1"], z0, z1)
-            elif side == "east":
-                c3 = make_box(x1_out - t - 1.0, x1_out + 1.0, fc["s0"], fc["s1"], z0, z1)
-            elif side == "south":
-                c3 = make_box(fc["s0"], fc["s1"], y0_out - 1.0, y0_out + t + 1.0, z0, z1)
+            owner = _find_owner_seg(side, fc["s0"], fc["s1"])
+            if owner is None:
+                continue
+            out_c = owner["out_coord"]
+            sgn = owner["sign"]
+            if side in ("west", "east"):
+                x_lo_c, x_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
+                c3 = make_box(x_lo_c, x_hi_c, fc["s0"], fc["s1"], z0, z1)
             else:
-                c3 = make_box(fc["s0"], fc["s1"], y1_out - t - 1.0, y1_out + 1.0, z0, z1)
+                y_lo_c, y_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
+                c3 = make_box(fc["s0"], fc["s1"], y_lo_c, y_hi_c, z0, z1)
             solid = solid.cut(c3)
+            cutout_owners.append((side, fc, owner))
 
     # --- 2. EXACT SYNCHRONIZED 1:1 K-FACTOR FLAT PATTERN (2D SHAPELY) ---
-    # Web lies in flat coords identical to 3D XY: [tx0, tx1] x [ty0, ty1]
-    # Unfolding each flange outward across its bend zone of width `ba`:
-    #   West bend zone:  x in [tx0 - ba, tx0],   y in [fy_lo, fy_hi]
-    #   West flat flange: x in [tx0 - ba - flat_flange_ext, tx0 - ba], y in [fy_lo, fy_hi]
-    #   East bend zone:  x in [tx1, tx1 + ba],   y in [fy_lo, fy_hi]
-    #   East flat flange: x in [tx1 + ba, tx1 + ba + flat_flange_ext], y in [fy_lo, fy_hi]
-    #   South bend zone: y in [ty0 - ba, ty0],   x in [fx_lo, fx_hi]
-    #   South flat flange: y in [ty0 - ba - flat_flange_ext, ty0 - ba], x in [fx_lo, fx_hi]
-    #   North bend zone: y in [ty1, ty1 + ba],   x in [fx_lo, fx_hi]
-    #   North flat flange: y in [ty1 + ba, ty1 + ba + flat_flange_ext], x in [fx_lo, fx_hi]
-    # Note: corner relief notches naturally appear at the 4 corners (width = ba + 0.2 >= relief_w,
-    # depth = relief_d) where the web meets the orthogonal bend zones!
     p_web = sbox(tx0, ty0, tx1, ty1)
-    p_west = sbox(tx0 - ba - flat_flange_ext, fy_lo, tx0, fy_hi)
-    p_east = sbox(tx1, fy_lo, tx1 + ba + flat_flange_ext, fy_hi)
-    p_south = sbox(fx_lo, ty0 - ba - flat_flange_ext, fx_hi, ty0)
-    p_north = sbox(fx_lo, ty1, fx_hi, ty1 + ba + flat_flange_ext)
+    for n2d in web_notches_2d:
+        p_web = p_web.difference(n2d)
 
-    # Check whether any two flanges overlap in flat space (non-zero intersection area > 1e-4)
-    flange_polys = [p_west, p_east, p_south, p_north]
+    flange_polys: list[Polygon] = []
+    bends: list[dict[str, Any]] = []
+    bend_dir_label = "UP" if fold_direction > 0 else "DOWN"
+
+    for side, segs in segments_by_side.items():
+        for seg in segs:
+            ax, sgn = seg["axis"], seg["sign"]
+            tan_c, s0, s1 = seg["tangent_coord"], seg["s0"], seg["s1"]
+            if ax == "Y":
+                if sgn < 0:
+                    fp = sbox(tan_c - ba - flat_flange_ext, s0, tan_c, s1)
+                    bz = sbox(tan_c - ba, s0, tan_c, s1)
+                    p0, p1 = [round(tan_c - ba / 2.0, 4), round(s0, 4)], [round(tan_c - ba / 2.0, 4), round(s1, 4)]
+                else:
+                    fp = sbox(tan_c, s0, tan_c + ba + flat_flange_ext, s1)
+                    bz = sbox(tan_c, s0, tan_c + ba, s1)
+                    p0, p1 = [round(tan_c + ba / 2.0, 4), round(s0, 4)], [round(tan_c + ba / 2.0, 4), round(s1, 4)]
+            else:
+                if sgn < 0:
+                    fp = sbox(s0, tan_c - ba - flat_flange_ext, s1, tan_c)
+                    bz = sbox(s0, tan_c - ba, s1, tan_c)
+                    p0, p1 = [round(s0, 4), round(tan_c - ba / 2.0, 4)], [round(s1, 4), round(tan_c - ba / 2.0, 4)]
+                else:
+                    fp = sbox(s0, tan_c, s1, tan_c + ba + flat_flange_ext)
+                    bz = sbox(s0, tan_c, s1, tan_c + ba)
+                    p0, p1 = [round(s0, 4), round(tan_c + ba / 2.0, 4)], [round(s1, 4), round(tan_c + ba / 2.0, 4)]
+            flange_polys.append(fp)
+            bends.append(
+                {
+                    "id": seg["id"],
+                    "p0": p0,
+                    "p1": p1,
+                    "angle_deg": 90.0,
+                    "direction": bend_dir_label,
+                    "inner_radius_mm": r_i,
+                    "k_factor": k_factor,
+                    "bend_allowance_mm": round(ba, 4),
+                    "flange_length_mm": round(flange_height, 3),
+                    "bend_zone_polygon": bz,
+                    "has_relief": True,
+                    "relief_width_mm": round(max(relief_w, ba + 0.2), 3),
+                    "relief_depth_mm": round(max(relief_d, ba), 3),
+                }
+            )
+
     flange_overlap = False
     for i in range(len(flange_polys)):
         for j in range(i + 1, len(flange_polys)):
             if flange_polys[i].intersection(flange_polys[j]).area > 1e-4:
                 flange_overlap = True
 
-    outer_poly = unary_union([p_web, p_west, p_east, p_south, p_north])
-    # Carve crisp corner relief slots at the 4 corners (width >= relief_w, depth >= relief_d)
+    outer_poly = unary_union([p_web, *flange_polys])
     r_extra = max(0.0, relief_d - ba)
     if r_extra > 0.01:
-        rw_half = relief_w / 2.0
         for cx_r, cy_r in ((tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)):
             sx = 1.0 if cx_r == tx0 else -1.0
             sy = 1.0 if cy_r == ty0 else -1.0
@@ -239,72 +353,9 @@ def _build_four_flange_tray(
                 max(cy_r - sy * 0.2, cy_r + sy * r_extra),
             )
             outer_poly = outer_poly.difference(rbox)
+        for b in bends:
+            b["relief_depth_mm"] = round(max(relief_d, ba + r_extra), 3)
 
-    bend_dir_label = "UP" if fold_direction > 0 else "DOWN"
-    bends: list[dict[str, Any]] = [
-        {
-            "id": "BEND_WEST",
-            "p0": [round(tx0 - ba / 2.0, 4), round(fy_lo, 4)],
-            "p1": [round(tx0 - ba / 2.0, 4), round(fy_hi, 4)],
-            "angle_deg": 90.0,
-            "direction": bend_dir_label,
-            "inner_radius_mm": r_i,
-            "k_factor": k_factor,
-            "bend_allowance_mm": round(ba, 4),
-            "flange_length_mm": round(flange_height, 3),
-            "bend_zone_polygon": sbox(tx0 - ba, fy_lo, tx0, fy_hi),
-            "has_relief": True,
-            "relief_width_mm": round(max(relief_w, ba + 0.2), 3),
-            "relief_depth_mm": round(max(relief_d, ba + r_extra), 3),
-        },
-        {
-            "id": "BEND_EAST",
-            "p0": [round(tx1 + ba / 2.0, 4), round(fy_lo, 4)],
-            "p1": [round(tx1 + ba / 2.0, 4), round(fy_hi, 4)],
-            "angle_deg": 90.0,
-            "direction": bend_dir_label,
-            "inner_radius_mm": r_i,
-            "k_factor": k_factor,
-            "bend_allowance_mm": round(ba, 4),
-            "flange_length_mm": round(flange_height, 3),
-            "bend_zone_polygon": sbox(tx1, fy_lo, tx1 + ba, fy_hi),
-            "has_relief": True,
-            "relief_width_mm": round(max(relief_w, ba + 0.2), 3),
-            "relief_depth_mm": round(max(relief_d, ba + r_extra), 3),
-        },
-        {
-            "id": "BEND_SOUTH",
-            "p0": [round(fx_lo, 4), round(ty0 - ba / 2.0, 4)],
-            "p1": [round(fx_hi, 4), round(ty0 - ba / 2.0, 4)],
-            "angle_deg": 90.0,
-            "direction": bend_dir_label,
-            "inner_radius_mm": r_i,
-            "k_factor": k_factor,
-            "bend_allowance_mm": round(ba, 4),
-            "flange_length_mm": round(flange_height, 3),
-            "bend_zone_polygon": sbox(fx_lo, ty0 - ba, fx_hi, ty0),
-            "has_relief": True,
-            "relief_width_mm": round(max(relief_w, ba + 0.2), 3),
-            "relief_depth_mm": round(max(relief_d, ba + r_extra), 3),
-        },
-        {
-            "id": "BEND_NORTH",
-            "p0": [round(fx_lo, 4), round(ty1 + ba / 2.0, 4)],
-            "p1": [round(fx_hi, 4), round(ty1 + ba / 2.0, 4)],
-            "angle_deg": 90.0,
-            "direction": bend_dir_label,
-            "inner_radius_mm": r_i,
-            "k_factor": k_factor,
-            "bend_allowance_mm": round(ba, 4),
-            "flange_length_mm": round(flange_height, 3),
-            "bend_zone_polygon": sbox(fx_lo, ty1, fx_hi, ty1 + ba),
-            "has_relief": True,
-            "relief_width_mm": round(max(relief_w, ba + 0.2), 3),
-            "relief_depth_mm": round(max(relief_d, ba + r_extra), 3),
-        },
-    ]
-
-    # Map all web & flange cutouts onto exact 2D flat coordinates
     flat_cutouts: list[dict[str, Any]] = []
     for wc in web_cutouts:
         if wc["kind"] == "circle":
@@ -321,52 +372,45 @@ def _build_four_flange_tray(
                 }
             )
         else:
-            poly = sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"])
             flat_cutouts.append(
                 {
                     "id": wc["id"],
                     "kind": "rect",
-                    "polygon": poly,
+                    "polygon": sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"]),
                     "open_edge_notch": False,
                 }
             )
 
-    # Map flange cutouts via exact neutral-axis unfolding:
-    # A point on the vertical flange at distance `d_from_tangent` beyond the bend tangent line
-    # (where `d_from_tangent = (z - z_bend_axis)` for fold_direction=+1, or `(z_bend_axis - z)` for fold_direction=-1)
-    # maps in flat space to distance `ba + d_from_tangent` outward from the web tangent line!
-    for side, items in flange_cutouts.items():
-        for fc in items:
-            if fold_direction > 0:
-                d0 = max(0.0, fc["z0"] - z_bend_axis)
-                d1 = min(flat_flange_ext, fc["z1"] - z_bend_axis)
-            else:
-                d0 = max(0.0, z_bend_axis - fc["z1"])
-                d1 = min(flat_flange_ext, z_bend_axis - fc["z0"])
-            if d1 - d0 <= 0.1:
-                continue
-            is_open = d1 >= flat_flange_ext - 0.05
-            if side == "west":
-                poly = sbox(tx0 - ba - d1, fc["s0"], tx0 - ba - d0, fc["s1"])
-            elif side == "east":
-                poly = sbox(tx1 + ba + d0, fc["s0"], tx1 + ba + d1, fc["s1"])
-            elif side == "south":
-                poly = sbox(fc["s0"], ty0 - ba - d1, fc["s1"], ty0 - ba - d0)
-            else:
-                poly = sbox(fc["s0"], ty1 + ba + d0, fc["s1"], ty1 + ba + d1)
+    for side, fc, owner in cutout_owners:
+        if fold_direction > 0:
+            d0 = max(0.0, fc["z0"] - z_bend_axis)
+            d1 = min(flat_flange_ext, fc["z1"] - z_bend_axis)
+        else:
+            d0 = max(0.0, z_bend_axis - fc["z1"])
+            d1 = min(flat_flange_ext, z_bend_axis - fc["z0"])
+        if d1 - d0 <= 0.1:
+            continue
+        is_open = d1 >= flat_flange_ext - 0.05
+        tan_c = owner["tangent_coord"]
+        if side == "west":
+            poly = sbox(tan_c - ba - d1, fc["s0"], tan_c - ba - d0, fc["s1"])
+        elif side == "east":
+            poly = sbox(tan_c + ba + d0, fc["s0"], tan_c + ba + d1, fc["s1"])
+        elif side == "south":
+            poly = sbox(fc["s0"], tan_c - ba - d1, fc["s1"], tan_c - ba - d0)
+        else:
+            poly = sbox(fc["s0"], tan_c + ba + d0, fc["s1"], tan_c + ba + d1)
 
-            if is_open:
-                # Open-top/bottom edge notches trim the outer laser perimeter directly!
-                outer_poly = outer_poly.difference(poly.buffer(0.001))
-                # Still record for hole-to-bend clearance check (keep original polygon)
-            flat_cutouts.append(
-                {
-                    "id": fc["id"],
-                    "kind": "rect",
-                    "polygon": poly,
-                    "open_edge_notch": is_open,
-                }
-            )
+        if is_open:
+            outer_poly = outer_poly.difference(poly.buffer(0.001))
+        flat_cutouts.append(
+            {
+                "id": fc["id"],
+                "kind": "rect",
+                "polygon": poly,
+                "open_edge_notch": is_open,
+            }
+        )
 
     flat_spec = {
         "thickness_mm": t,
@@ -536,33 +580,23 @@ def build_sheet_metal_enclosure(
     density = float(mat.get("density_g_cm3", 2.68))
 
     enc = ir["enclosure"]
-    xy_clr = float(enc["pcb_xy_clearance_mm"])
     bot_clr = float(enc["bottom_clearance_mm"])
     top_clr = float(enc["top_clearance_mm"])
     base_flange_h = float(enc.get("base_flange_height_mm", 9.0))
-    cover_overlap = float(enc.get("cover_overlap_mm", 1.2))
     relief_w = float(enc.get("bend_relief_width_mm", 1.6))
     relief_d = float(enc.get("bend_relief_depth_mm", 2.6))
+    policy = ir.get("dfm_policy") or {}
+    min_h2b = float(policy.get("min_hole_to_bend_mm", 2.0 * t + r_i))
+    ossb = r_i + t
 
-    # --- Base Tray outer bounds ---
-    base_in_x0, base_in_x1 = -xy_clr, bw + xy_clr
-    base_in_y0, base_in_y1 = -xy_clr, bh + xy_clr
-    base_out_x0, base_out_x1 = base_in_x0 - t, base_in_x1 + t
-    base_out_y0, base_out_y1 = base_in_y0 - t, base_in_y1 + t
-    base_z_outer = -bot_clr - t  # e.g. -6.5 - 1.0 = -7.5 mm; bend tangent at Z = -5.5 mm
-    base_z_top = min(bt - 0.3, base_z_outer + base_flange_h)  # stops 0.3 mm below PCB top so top ports clear cleanly
+    # --- Base & Cover shared flush outer bounds (single 1.0 mm wall, SM-03 computed per side!) ---
+    base_z_outer = -bot_clr - t
+    base_z_top = min(bt - 0.3, base_z_outer + base_flange_h)
     base_flange_h = round(base_z_top - base_z_outer, 3)
 
-    # --- Top Cover outer bounds (wraps neatly around Base Tray with 0.2 mm assembly slip clearance) ---
-    slip = 0.2
-    cov_in_x0, cov_in_x1 = base_out_x0 - slip, base_out_x1 + slip
-    cov_in_y0, cov_in_y1 = base_out_y0 - slip, base_out_y1 + slip
-    cov_out_x0, cov_out_x1 = cov_in_x0 - t, cov_in_x1 + t
-    cov_out_y0, cov_out_y1 = cov_in_y0 - t, cov_in_y1 + t
-    cov_z_inner = max_top_z + top_clr  # e.g. 16.8 + 5.0 = 21.8 mm -> bend tangent at Z = 20.8 mm!
-    cov_z_outer = cov_z_inner + t  # 22.8 mm
-    # Cover flanges descend down to Z = -2.2 mm (overlapping base tray walls cleanly above J_SD/base bends!)
-    cov_flange_bot = max(base_z_outer + 3.0, -2.5)
+    cov_z_inner = max_top_z + top_clr
+    cov_z_outer = cov_z_inner + t
+    cov_flange_bot = round(base_z_top + 0.2, 3)  # flush butt-seam with 0.2 mm assembly gap -> single 1.0 mm port panel!
     cov_flange_h = round(cov_z_outer - cov_flange_bot, 3)
 
     # --- Collect Cutouts for Base Tray & Top Cover ---
@@ -576,7 +610,6 @@ def build_sheet_metal_enclosure(
     for mh in contract.get("mounting_holes", []):
         hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
         base_web_cutouts.append({"id": mh["id"], "kind": "circle", "cx": hx, "cy": hy, "radius": base_hole_r})
-        # PEM / brass cylindrical standoff sitting on base inner floor (-bot_clr) up to -seat_gap
         st_outer = make_cylinder(hx, hy, -bot_clr + 0.02, -seat_gap, standoff_r)
         st_bore = make_cylinder(hx, hy, -bot_clr - 0.5, 0.5, base_hole_r * 0.8)
         standoff_solids.append(st_outer.cut(st_bore))
@@ -589,7 +622,6 @@ def build_sheet_metal_enclosure(
     port_map = {p["id"]: p for p in contract.get("ports", [])}
     cov_top_rects: list[tuple[str, float, float, float, float]] = []
 
-    # RF keepout window in aluminum top cover (so 5052 Al never shields CYW43455)
     rf_records: list[dict[str, Any]] = []
     for rfw in ir.get("rf_windows") or []:
         w = rfw["window_mm"]
@@ -597,7 +629,6 @@ def build_sheet_metal_enclosure(
         cov_top_rects.append((f"RF_{rfw['target_id']}", x0, x1, y0, y1))
         rf_records.append({"target_id": rfw["target_id"], "window_xy_mm": [round(x0, 3), round(x1, 3), round(y0, 3), round(y1, 3)]})
 
-    # Collect directional ports
     raw_side_cov: dict[str, list[tuple[str, float, float, float, float]]] = {"east": [], "west": [], "south": [], "north": []}
     for pir in ir.get("ports", []):
         pid = pir["port_id"]
@@ -614,38 +645,35 @@ def build_sheet_metal_enclosure(
         if direction == "top":
             cov_top_rects.append((pid, bb["xmin"] - clr, bb["xmax"] + clr, bb["ymin"] - clr, bb["ymax"] + clr))
             port_records.append({"port_id": pid, "direction": "top"})
-        elif p["side"] == "bottom" and direction == "west":
-            # Bottom microSD card slot: cuts through BOTH base tray west flange AND cover west flange!
-            y0, y1 = bb["ymin"] - clr, bb["ymax"] + clr
-            z0 = max(base_z_outer + r_i + t + 3.2, bb["zmin"] - 0.45)
-            z1 = base_z_top + 0.5  # open top notch on base tray -> clean & >= 3.2 mm from bend!
-            base_flange_cutouts["west"].append({"id": pid, "s0": y0, "s1": y1, "z0": z0, "z1": z1})
-            # Also open bottom notch on cover west flange so cover never blocks microSD card!
-            raw_side_cov["west"].append((pid, y0, y1, cov_flange_bot - 0.5, bb["zmax"] + 0.5))
-            port_records.append({"port_id": pid, "direction": "west", "side": "bottom"})
-        elif direction in ("east", "west") and p["side"] == "top":
-            s0, s1 = bb["ymin"] - clr, bb["ymax"] + clr
+        elif p["side"] == "bottom" and direction in ("east", "west", "south", "north"):
+            s0, s1 = (
+                (bb["ymin"] - clr, bb["ymax"] + clr)
+                if direction in ("east", "west")
+                else (bb["xmin"] - clr, bb["xmax"] + clr)
+            )
+            z0 = max(base_z_outer + ossb + 3.2, bb["zmin"] - 0.45)
+            z1 = base_z_top + 0.5
+            base_flange_cutouts[direction].append({"id": pid, "s0": s0, "s1": s1, "z0": z0, "z1": z1})
+            if cov_flange_bot < bb["zmax"] + 0.5:
+                raw_side_cov[direction].append((pid, s0, s1, cov_flange_bot - 0.5, bb["zmax"] + 0.5))
+            port_records.append({"port_id": pid, "direction": direction, "side": "bottom"})
+        elif direction in ("east", "west", "south", "north") and p["side"] == "top":
+            s0, s1 = (
+                (bb["ymin"] - clr, bb["ymax"] + clr)
+                if direction in ("east", "west")
+                else (bb["xmin"] - clr, bb["xmax"] + clr)
+            )
             z0 = max(cov_flange_bot + 1.8, bb["zmin"] - 0.5)
-            z1 = min(cov_z_outer - (r_i + t) - 3.2, bb["zmax"] + clr)
-            # If port is very close to bottom of cover flange, extend cleanly to open bottom edge!
+            z1 = min(cov_z_outer - ossb - 3.2, bb["zmax"] + clr)
             if z0 - cov_flange_bot < 2.2:
                 z0 = cov_flange_bot - 0.5
             raw_side_cov[direction].append((pid, s0, s1, z0, z1))
             if base_z_top > bb["zmin"] + 0.5:
-                base_flange_cutouts[direction].append({"id": f"{pid}_base", "s0": s0, "s1": s1, "z0": max(base_z_outer + r_i + t + 3.2, bb["zmin"] - 0.3), "z1": base_z_top + 0.5})
-            port_records.append({"port_id": pid, "direction": direction})
-        elif direction in ("south", "north") and p["side"] == "top":
-            s0, s1 = bb["xmin"] - clr, bb["xmax"] + clr
-            z0 = max(cov_flange_bot + 1.8, bb["zmin"] - 0.5)
-            z1 = min(cov_z_outer - (r_i + t) - 3.2, bb["zmax"] + clr)
-            if z0 - cov_flange_bot < 2.2:
-                z0 = cov_flange_bot - 0.5
-            raw_side_cov[direction].append((pid, s0, s1, z0, z1))
-            if base_z_top > bb["zmin"] + 0.5:
-                base_flange_cutouts[direction].append({"id": f"{pid}_base", "s0": s0, "s1": s1, "z0": max(base_z_outer + r_i + t + 3.2, bb["zmin"] - 0.3), "z1": base_z_top + 0.5})
+                base_flange_cutouts[direction].append(
+                    {"id": f"{pid}_base", "s0": s0, "s1": s1, "z0": max(base_z_outer + ossb + 3.2, bb["zmin"] - 0.3), "z1": base_z_top + 0.5}
+                )
             port_records.append({"port_id": pid, "direction": direction})
 
-    # Merge any side flange cutouts closer than 1.8 mm (guaranteeing min web >= 1.5 mm)
     for side, items in raw_side_cov.items():
         if not items:
             continue
@@ -660,7 +688,6 @@ def build_sheet_metal_enclosure(
         for pids, s0, s1, z0, z1 in merged:
             cov_flange_cutouts[side].append({"id": "+".join(pids), "s0": s0, "s1": s1, "z0": z0, "z1": z1})
 
-    # Merge closely adjacent top cutouts on cover (e.g. CSI0+DSI1, or RF+GPIO if web < 2.0 mm)
     merged_top: list[tuple[list[str], float, float, float, float]] = []
     for pid, x0, x1, y0, y1 in cov_top_rects:
         merged_flag = False
@@ -679,6 +706,108 @@ def build_sheet_metal_enclosure(
         cov_web_cutouts.append({"id": "+".join(pids), "kind": "rect", "x0": x0, "x1": x1, "y0": y0, "y1": y1})
         top_exclusions.append((x0 - 2.5, x1 + 2.5, y0 - 2.5, y1 + 2.5))
 
+    # Compute tight per-side outer bounds satisfying both PCB clearance (>= 0.8 mm) and SM-03 (>= 3.2 mm).
+    h2b_pad = min_h2b + 0.2
+    min_edge_clr = 0.8
+    out_x0 = -min_edge_clr - t
+    out_x1 = bw + min_edge_clr + t
+    out_y0 = -min_edge_clr - t
+    out_y1 = bh + min_edge_clr + t
+
+    all_web_cutouts_polys: list[Polygon] = []
+    for wc in base_web_cutouts:
+        all_web_cutouts_polys.append(Point(wc["cx"], wc["cy"]).buffer(wc["radius"], quad_segs=24))
+    for wc in cov_web_cutouts:
+        all_web_cutouts_polys.append(sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"]))
+
+    for poly in all_web_cutouts_polys:
+        bx0, by0, bx1, by1 = poly.bounds
+        out_x0 = min(out_x0, bx0 - h2b_pad - ossb)
+        out_x1 = max(out_x1, bx1 + h2b_pad + ossb)
+        out_y0 = min(out_y0, by0 - h2b_pad - ossb)
+        out_y1 = max(out_y1, by1 + h2b_pad + ossb)
+
+    out_x0, out_x1 = round(out_x0, 3), round(out_x1, 3)
+    out_y0, out_y1 = round(out_y0, 3), round(out_y1, 3)
+
+    # Plan dynamic inset bezel tabs for any external port groups recessed > 1.0 mm inside the main wall.
+    base_cutout_polys = [Point(wc["cx"], wc["cy"]).buffer(wc["radius"], quad_segs=24) for wc in base_web_cutouts]
+    cov_cutout_polys = [sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"]) for wc in cov_web_cutouts]
+    bezel_groups = plan_flush_bezel_groups(
+        contract,
+        ir,
+        {"east": out_x1, "west": out_x0, "south": out_y0, "north": out_y1},
+        {"east": bw, "west": 0.0, "south": 0.0, "north": bh},
+        trigger_recess_mm=1.0,
+        target_recess_mm=0.65,
+        min_wall_keep_mm=t + 0.65,
+        side_margin_mm=1.6,
+        merge_gap_mm=3.0,
+    )
+    base_inset_tabs: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
+    cov_inset_tabs: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
+    bezel_records: list[dict[str, Any]] = []
+    ba = bend_allowance_mm(90.0, r_i, t, k_factor)
+
+    for grp in bezel_groups:
+        side = grp["direction"]
+        host_is_base = grp["side_mount"] == "bottom"
+        host_polys = base_cutout_polys if host_is_base else cov_cutout_polys
+        host_tabs = base_inset_tabs if host_is_base else cov_inset_tabs
+        sgn = float(grp["sign"])
+        main_out = out_x0 if side == "west" else (out_x1 if side == "east" else (out_y0 if side == "south" else out_y1))
+        span_lo = (out_y0 + ossb + 0.2) if side in ("west", "east") else (out_x0 + ossb + 0.2)
+        span_hi = (out_y1 - ossb - 0.2) if side in ("west", "east") else (out_x1 - ossb - 0.2)
+        s0 = max(span_lo, float(grp["span"][0]))
+        s1 = min(span_hi, float(grp["span"][1]))
+        if s1 - s0 < 4.0:
+            continue
+
+        # Nudge tab_out outward in 0.05 mm steps only if needed to preserve SM-03 (>= min_h2b + 0.05) on host web.
+        chosen_out: float | None = None
+        cand = float(grp["panel_coord"])
+        for _ in range(30):
+            if sgn * (cand - main_out) > 0.0:
+                break
+            tan_c = cand - sgn * ossb
+            if side == "west":
+                bzone = sbox(tan_c - ba, s0, tan_c, s1)
+            elif side == "east":
+                bzone = sbox(tan_c, s0, tan_c + ba, s1)
+            elif side == "south":
+                bzone = sbox(s0, tan_c - ba, s1, tan_c)
+            else:
+                bzone = sbox(s0, tan_c, s1, tan_c + ba)
+            if all(p.distance(bzone) >= min_h2b + 0.05 for p in host_polys):
+                chosen_out = round(cand, 3)
+                break
+            cand += sgn * 0.05
+
+        if chosen_out is None:
+            continue
+        host_tabs[side].append({"s0": round(s0, 3), "s1": round(s1, 3), "out_coord": chosen_out})
+        bezel_records.append(
+            {
+                "direction": side,
+                "owner": "sheet_metal_base" if host_is_base else "sheet_metal_cover",
+                "port_ids": grp["port_ids"],
+                "panel_coord_mm": chosen_out,
+                "span_mm": [round(s0, 3), round(s1, 3)],
+            }
+        )
+        # If cover hosts an inset tab above the base rim, notch the base wall directly below so no shelf overhangs the plug.
+        if not host_is_base and base_z_top >= float(grp["z_span"][0]) - 2.5:
+            p_s0, p_s1 = float(grp["port_span"][0]), float(grp["port_span"][1])
+            base_flange_cutouts[side].append(
+                {
+                    "id": f"BAY_{'_'.join(grp['port_ids'])}",
+                    "s0": round(p_s0, 3),
+                    "s1": round(p_s1, 3),
+                    "z0": round(base_z_outer + ossb + 3.2, 3),
+                    "z1": round(base_z_top + 0.5, 3),
+                }
+            )
+
     # Add laser-cut top convection vent slots (all >= 3.5 mm from bends and >= 2.2 mm web between slots)
     vent_cfg = (ir.get("features") or {}).get("vent_grille") or {}
     vent_slots_built = 0
@@ -686,9 +815,8 @@ def build_sheet_metal_enclosure(
         sw = float(vent_cfg.get("slot_width_mm", 2.4))
         pitch = float(vent_cfg.get("slot_pitch_mm", 5.0))
         slen = float(vent_cfg.get("slot_length_mm", 12.0))
-        # Stay strictly >= 3.5 mm inside cover bend tangent lines
-        cov_tx0, cov_tx1 = cov_out_x0 + r_i + t, cov_out_x1 - (r_i + t)
-        cov_ty0, cov_ty1 = cov_out_y0 + r_i + t, cov_out_y1 - (r_i + t)
+        cov_tx0, cov_tx1 = out_x0 + ossb, out_x1 - ossb
+        cov_ty0, cov_ty1 = out_y0 + ossb, out_y1 - ossb
         x_start = max(cov_tx0 + 8.0, 12.0)
         x_end = min(cov_tx1 - 12.0, bw - 10.0)
         for row_idx, yc in enumerate((bh * 0.36, bh * 0.66)):
@@ -711,10 +839,10 @@ def build_sheet_metal_enclosure(
 
     # --- Build 3D Folded Solids + Synchronized K-Factor Flat Patterns ---
     base_solid, base_flat = _build_four_flange_tray(
-        x0_out=base_out_x0,
-        x1_out=base_out_x1,
-        y0_out=base_out_y0,
-        y1_out=base_out_y1,
+        x0_out=out_x0,
+        x1_out=out_x1,
+        y0_out=out_y0,
+        y1_out=out_y1,
         z_web_outer=base_z_outer,
         flange_height=base_flange_h,
         fold_direction=+1,
@@ -725,13 +853,14 @@ def build_sheet_metal_enclosure(
         relief_d=relief_d,
         web_cutouts=base_web_cutouts,
         flange_cutouts=base_flange_cutouts,
+        inset_tabs=base_inset_tabs,
     )
 
     cover_solid, cover_flat = _build_four_flange_tray(
-        x0_out=cov_out_x0,
-        x1_out=cov_out_x1,
-        y0_out=cov_out_y0,
-        y1_out=cov_out_y1,
+        x0_out=out_x0,
+        x1_out=out_x1,
+        y0_out=out_y0,
+        y1_out=out_y1,
         z_web_outer=cov_z_outer,
         flange_height=cov_flange_h,
         fold_direction=-1,
@@ -742,6 +871,7 @@ def build_sheet_metal_enclosure(
         relief_d=relief_d,
         web_cutouts=cov_web_cutouts,
         flange_cutouts=cov_flange_cutouts,
+        inset_tabs=cov_inset_tabs,
     )
 
     # --- REAL SHEET METAL DFM AUDIT ---
@@ -822,6 +952,7 @@ def build_sheet_metal_enclosure(
             "bend_deduction_90_mm": base_flat["bend_deduction_90_mm"],
             "vent_slots_count": vent_slots_built,
             "rf_windows": rf_records,
+            "flush_bezel_tabs": bezel_records,
         },
         "ports": port_records,
         "dfm": dfm_combined,
