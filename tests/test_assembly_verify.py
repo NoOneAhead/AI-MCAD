@@ -30,6 +30,7 @@ def test_all_three_processes_zero_interference_positive(rpi5_contract):
         assert ver["mounting_coaxiality"]["max_eccentricity_mm"] <= 0.01
         assert ver["port_clearances"]["passed"] is True
         assert ver["port_clearances"]["recess_limit_mm"] == [-1.5, 1.2]
+        assert ver["port_clearances"]["opening_top_gap_limit_mm"] == [0.15, 1.25]
         external_ports = [
             p for p in ver["port_clearances"]["ports"]
             if "recess_depth_mm" in p
@@ -44,6 +45,19 @@ def test_all_three_processes_zero_interference_positive(rpi5_contract):
                 f"{proc} {ep['port_id']} recess_depth_mm={ep['recess_depth_mm']} out of [-1.5, 1.2]"
             )
             assert ep["recess_passed"] is True
+        shielded_ports = [
+            p for p in ver["port_clearances"]["ports"]
+            if "opening_top_gap_mm" in p
+        ]
+        assert {p["port_id"] for p in shielded_ports} == {
+            "J_ETH", "J_USB2", "J_USB3", "J_USBC", "J_HDMI0", "J_HDMI1"
+        }
+        for sp in shielded_ports:
+            assert sp["opening_top_gap_mm"] is not None, f"{proc} {sp['port_id']} missing opening_top_gap_mm"
+            assert 0.15 <= sp["opening_top_gap_mm"] <= 1.25, (
+                f"{proc} {sp['port_id']} opening_top_gap_mm={sp['opening_top_gap_mm']} out of [0.15, 1.25]"
+            )
+            assert sp["opening_top_gap_passed"] is True
         internal_ports = {
             p["port_id"]: p
             for p in ver["port_clearances"]["ports"]
@@ -161,5 +175,38 @@ def test_assembly_verifier_catches_deeply_recessed_port_negative(rpi5_contract):
     assert eth_row["recess_depth_mm"] is not None and eth_row["recess_depth_mm"] > 2.5
     assert eth_row["recess_passed"] is False
     assert eth_row["passed"] is False
+    assert ver["port_clearances"]["passed"] is False
+    assert ver["passed"] is False
+
+
+def test_assembly_verifier_catches_tall_port_opening_gap_negative(rpi5_contract):
+    ir = propose_enclosure_ir(rpi5_contract, "fdm_3d_print")
+    res = build_print3d_enclosure(rpi5_contract, ir)
+    j_usbc = next(p for p in rpi5_contract["ports"] if p["id"] == "J_USBC")
+    bb = j_usbc["bbox_mm"]
+    # Carve the J_USBC through-window 3.5 mm taller straight through the south wall:
+    # 0 PCB collision, 0 self collision, 0 corridor blockage, flush recess_depth_mm,
+    # yet huge 3.5+ mm void above the connector MUST fail opening_top_gap_mm gate!
+    tall_cut = make_box(
+        bb["xmin"] - 0.65,
+        bb["xmax"] + 0.65,
+        -5.0,
+        1.0,
+        bb["zmax"],
+        bb["zmax"] + 3.6,
+    )
+    bad_solids = {
+        "bottom_shell": res["solids"]["bottom_shell"].cut(tall_cut),
+        "top_shell": res["solids"]["top_shell"].cut(tall_cut),
+    }
+    ver = verify_assembly(rpi5_contract, bad_solids, ir=ir, companion_step_path="")
+    assert ver["interference_volume_mm3"] == 0.0
+    assert ver["self_interference_volume_mm3"] == 0.0
+    usbc_row = next(r for r in ver["port_clearances"]["ports"] if r["port_id"] == "J_USBC")
+    assert usbc_row["corridor_blocked_mm3"] == 0.0
+    assert usbc_row["recess_passed"] is True
+    assert usbc_row["opening_top_gap_mm"] is not None and usbc_row["opening_top_gap_mm"] > 3.4
+    assert usbc_row["opening_top_gap_passed"] is False
+    assert usbc_row["passed"] is False
     assert ver["port_clearances"]["passed"] is False
     assert ver["passed"] is False

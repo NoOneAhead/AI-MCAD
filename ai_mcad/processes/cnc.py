@@ -232,8 +232,9 @@ def build_cnc_enclosure(
     xy_clr = float(enc["pcb_xy_clearance_mm"])
     bot_clr = float(enc["bottom_clearance_mm"])
     top_clr = float(enc["top_clearance_mm"])
-    # Lower CNC baseplate rim stops 0.35 mm below PCB top so top-side I/O plugs have >= 0.40 mm lower clearance!
-    bot_rim_z = round(bt - 0.35, 3)
+    # Lower CNC baseplate rim stops 0.65 mm below PCB top so top-side I/O plugs clear cleanly
+    # and bottom-side card slots stay <= 1.00 mm top gap under the upper armor seam.
+    bot_rim_z = round(bt - 0.65, 3)
     split_z = round(bot_rim_z + 0.05, 3)
     r_out = float(enc.get("outer_corner_radius_mm", 3.5))
     r_in = float(enc.get("inner_corner_radius_mm", 2.0))
@@ -491,41 +492,51 @@ def build_cnc_enclosure(
         top_solid = top_solid.cut(cut_vol)
 
     # Cut open-bottom side ports on Upper CNC Armor (100% 3-axis machinable from -Z setup!)
-    # Merge adjacent side ports if aluminum pillar between them would be < 1.8 mm (chatter/thin-wall risk)
+    # When adjacent ports have a pillar < 1.8 mm, use a stepped-ceiling merge: remove only the
+    # thin inter-port pillar up to min(z1_prev, z1_next) while keeping each port's own tight z1!
     for side, items in side_ports.items():
         if not items:
             continue
         items.sort(key=lambda t: t[1])
-        merged_side: list[tuple[list[str], float, float, float, float]] = []
-        for pid, s0, s1, z0, z1 in items:
-            if merged_side and (s0 - merged_side[-1][2]) < 1.8:
-                prev_ids, ps0, ps1, pz0, pz1 = merged_side[-1]
-                merged_side[-1] = (prev_ids + [pid], min(ps0, s0), max(ps1, s1), min(pz0, z0), max(pz1, z1))
+        groups: list[list[tuple[str, float, float, float, float]]] = []
+        for item in items:
+            if groups and (item[1] - groups[-1][-1][2]) < 1.8:
+                groups[-1].append(item)
             else:
-                merged_side.append(([pid], s0, s1, z0, z1))
+                groups.append([item])
 
-        for ids, s0, s1, z0, z1 in merged_side:
-            # Clamp to straight wall section (avoid slicing into outer rounded corners)
-            if side in ("east", "west"):
-                s0 = max(in_y0 + r_in + 0.2, s0)
-                s1 = min(in_y1 - r_in - 0.2, s1)
-            else:
-                s0 = max(in_x0 + r_in + 0.2, s0)
-                s1 = min(in_x1 - r_in - 0.2, s1)
-            cut_s = _make_cnc_open_side_cutout(
-                side,
-                in_x1 if side == "east" else (in_x0 if side == "west" else (in_y0 if side == "south" else in_y1)),
-                out_x1 if side == "east" else (out_x0 if side == "west" else (out_y0 if side == "south" else out_y1)),
-                s0,
-                s1,
-                z0,
-                z1,
-                min_r,
-            )
-            top_solid = top_solid.cut(cut_s)
-            for pid in ids:
+        wall_in = in_x1 if side == "east" else (in_x0 if side == "west" else (in_y0 if side == "south" else in_y1))
+        wall_out = out_x1 if side == "east" else (out_x0 if side == "west" else (out_y0 if side == "south" else out_y1))
+        lim_lo = (in_y0 + r_in + 0.2) if side in ("east", "west") else (in_x0 + r_in + 0.2)
+        lim_hi = (in_y1 - r_in - 0.2) if side in ("east", "west") else (in_x1 - r_in - 0.2)
+
+        for grp in groups:
+            clamped: list[tuple[str, float, float, float, float]] = []
+            for pid, s0, s1, z0, z1 in grp:
+                cs0 = max(lim_lo, s0)
+                cs1 = min(lim_hi, s1)
+                if cs1 - cs0 > 0.2:
+                    clamped.append((pid, cs0, cs1, z0, z1))
+            for k, (pid, cs0, cs1, z0, z1) in enumerate(clamped):
+                if k > 0:
+                    _, ps0, ps1, pz0, pz1 = clamped[k - 1]
+                    if cs0 > ps1:
+                        # Remove thin inter-port aluminum sliver only up to the shorter neighbor's ceiling.
+                        cut_gap = _make_cnc_open_side_cutout(
+                            side,
+                            wall_in,
+                            wall_out,
+                            ps1 - 0.01,
+                            cs0 + 0.01,
+                            min(pz0, z0),
+                            min(pz1, z1),
+                            min_r,
+                        )
+                        top_solid = top_solid.cut(cut_gap)
+                cut_s = _make_cnc_open_side_cutout(side, wall_in, wall_out, cs0, cs1, z0, z1, min_r)
+                top_solid = top_solid.cut(cut_s)
                 port_records.append(
-                    {"port_id": pid, "direction": side, "span_mm": [round(s0, 3), round(s1, 3)], "z_mm": [round(split_z, 3), round(z1, 3)]}
+                    {"port_id": pid, "direction": side, "span_mm": [round(cs0, 3), round(cs1, 3)], "z_mm": [round(split_z, 3), round(z1, 3)]}
                 )
 
     # Guarantee EVERY concave vertical corner on Upper CNC Armor has R >= 1.6 mm!

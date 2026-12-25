@@ -36,6 +36,8 @@ from .geometry import build_pcb_brep, make_box, solid_bbox_mm
 
 RECESS_MIN_MM = -1.5
 RECESS_MAX_MM = 1.2
+OPENING_TOP_GAP_MIN_MM = 0.15
+OPENING_TOP_GAP_MAX_MM = 1.25
 
 
 def _fast_bbox(shape_wrapped) -> tuple[float, float, float, float, float, float]:
@@ -240,6 +242,69 @@ def _measure_port_recess_depth_mm(
     n = len(hits_signed_recess)
     mid = hits_signed_recess[n // 2] if (n % 2 == 1) else 0.5 * (hits_signed_recess[n // 2 - 1] + hits_signed_recess[n // 2])
     return round(float(mid), 4)
+
+
+def _measure_opening_top_gap_mm(
+    intersectors: list[IntCurvesFace_ShapeIntersector],
+    direction: str,
+    bb: dict[str, float],
+    recess_mm: float | None,
+    enc_zmax: float,
+) -> float | None:
+    """Measure vertical clearance from port top (bb['zmax']) to through-hole inner ceiling along +Z.
+
+    Probes at the horizontal center of the port across radial stations just inside the local outer
+    panel surface so outer stepped bezel pockets do not mask the sealing through-hole wall.
+    """
+    if recess_mm is None:
+        return None
+    z_mid = 0.5 * (float(bb["zmin"]) + float(bb["zmax"]))
+    z_max_probe = max(enc_zmax, float(bb["zmax"])) + 10.0 - z_mid
+    inward_offsets = (0.15, 0.45, 0.75)
+
+    if direction == "east":
+        u_mid = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+        panel_x = float(bb["xmax"]) + recess_mm
+        probe_pts = [(panel_x - off, u_mid) for off in inward_offsets]
+    elif direction == "west":
+        u_mid = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+        panel_x = float(bb["xmin"]) - recess_mm
+        probe_pts = [(panel_x + off, u_mid) for off in inward_offsets]
+    elif direction == "north":
+        u_mid = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+        panel_y = float(bb["ymax"]) + recess_mm
+        probe_pts = [(u_mid, panel_y - off) for off in inward_offsets]
+    elif direction == "south":
+        u_mid = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+        panel_y = float(bb["ymin"]) - recess_mm
+        probe_pts = [(u_mid, panel_y + off) for off in inward_offsets]
+    else:
+        return None
+
+    best_open_top_z: float | None = None
+    for px, py in probe_pts:
+        line = gp_Lin(gp_Pnt(px, py, z_mid), gp_Dir(0.0, 0.0, 1.0))
+        station_top_z: float | None = None
+        for inter in intersectors:
+            inter.Perform(line, 0.0, z_max_probe)
+            if not inter.IsDone():
+                continue
+            for idx in range(1, inter.NbPnt() + 1):
+                pnt = inter.Pnt(idx)
+                face = inter.Face(idx)
+                normal = _eval_face_outward_normal(face, inter.UParameter(idx), inter.VParameter(idx))
+                if normal is None or normal[2] > -0.5:
+                    continue
+                hz = float(pnt.Z())
+                if station_top_z is None or hz < station_top_z:
+                    station_top_z = hz
+        if station_top_z is not None:
+            if best_open_top_z is None or station_top_z < best_open_top_z:
+                best_open_top_z = station_top_z
+
+    if best_open_top_z is None:
+        return None
+    return round(best_open_top_z - float(bb["zmax"]), 4)
 
 
 def verify_assembly(
@@ -573,6 +638,15 @@ def verify_assembly(
             row["recess_depth_mm"] = recess_mm
             row["recess_passed"] = recess_ok
             port_ok = port_ok and recess_ok
+            if p.get("category") == "shielded_io":
+                top_gap_mm = _measure_opening_top_gap_mm(enc_intersectors, direction, bb, recess_mm, enc_zmax)
+                top_gap_ok = (
+                    top_gap_mm is not None
+                    and OPENING_TOP_GAP_MIN_MM <= top_gap_mm <= OPENING_TOP_GAP_MAX_MM
+                )
+                row["opening_top_gap_mm"] = top_gap_mm
+                row["opening_top_gap_passed"] = top_gap_ok
+                port_ok = port_ok and top_gap_ok
         row["passed"] = port_ok
         port_rows.append(row)
     ports_passed = all(r["passed"] for r in port_rows)
@@ -636,6 +710,7 @@ def verify_assembly(
         "port_clearances": {
             "passed": ports_passed,
             "recess_limit_mm": [RECESS_MIN_MM, RECESS_MAX_MM],
+            "opening_top_gap_limit_mm": [OPENING_TOP_GAP_MIN_MM, OPENING_TOP_GAP_MAX_MM],
             "ports": port_rows,
         },
         "rf_keepout": {

@@ -369,34 +369,42 @@ def build_print3d_enclosure(
         if direction == "east":
             y0, y1 = bb["ymin"] - clr, bb["ymax"] + clr
             z0, z1 = max(in_z0 + 1.3, bb["zmin"] - 0.4), min(in_z1 - 0.2, bb["zmax"] + clr)
-            # Cut cleanly through east wall spanning split_z (both shells get open-seam U-cutouts -> 0 overhangs!)
+            # Cut cleanly through east wall spanning split_z; only notch top_shell when port top exceeds seam skirt.
             cut_bot = make_box(in_x1 - 1.0, out_x1 + 2.0, y0, y1, z0, split_z + lip_h + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
-            if z1 > split_z:
+            cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
+            if cut_top_applied:
                 cut_top = make_box(in_x1 - 1.0, out_x1 + 2.0, y0, y1, split_z - 1.0, z1)
                 top_solid = top_solid.cut(cut_top)
-            port_records.append({"port_id": pid, "direction": direction, "opening_y": [round(y0, 3), round(y1, 3)], "opening_z": [round(z0, 3), round(z1, 3)]})
+            z_top_eff = z1 if cut_top_applied else split_z + 0.15
+            port_records.append({"port_id": pid, "direction": direction, "opening_y": [round(y0, 3), round(y1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
 
         elif direction == "south":
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             z0 = max(in_z0 + 1.3, bb["zmin"] - 0.4)
-            # Clear the top shell's interlock skirt and 45° outer chamfer step so plugs see a full window.
-            z1 = min(in_z1 - 0.5, max(z_step_lo + step_w + 0.15, bb["zmax"] + clr + 1.2))
+            z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
             cut_bot = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, z0, split_z + lip_h + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
-            cut_top = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, z1)
-            top_solid = top_solid.cut(cut_top)
-            port_records.append({"port_id": pid, "direction": direction, "opening_x": [round(x0, 3), round(x1, 3)], "opening_z": [round(z0, 3), round(z1, 3)]})
+            # Keep top_shell inner skirt solid down to split_z + 0.15 for low ports; outer bezel pocket handles plug boot clearance.
+            cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
+            if cut_top_applied:
+                cut_top = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, z1)
+                top_solid = top_solid.cut(cut_top)
+            z_top_eff = z1 if cut_top_applied else split_z + 0.15
+            port_records.append({"port_id": pid, "direction": direction, "opening_x": [round(x0, 3), round(x1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
 
         elif direction == "north":
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             z0 = max(in_z0 + 1.3, bb["zmin"] - 0.4)
-            z1 = min(in_z1 - 0.5, max(z_step_lo + step_w + 0.15, bb["zmax"] + clr + 1.2))
+            z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
             cut_bot = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, z0, split_z + lip_h + 2.0)
             bot_solid = bot_solid.cut(cut_bot)
-            cut_top = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, z1)
-            top_solid = top_solid.cut(cut_top)
-            port_records.append({"port_id": pid, "direction": direction, "opening_x": [round(x0, 3), round(x1, 3)], "opening_z": [round(z0, 3), round(z1, 3)]})
+            cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
+            if cut_top_applied:
+                cut_top = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, z1)
+                top_solid = top_solid.cut(cut_top)
+            z_top_eff = z1 if cut_top_applied else split_z + 0.15
+            port_records.append({"port_id": pid, "direction": direction, "opening_x": [round(x0, 3), round(x1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
 
         elif direction == "west":
             y0, y1 = bb["ymin"] - clr, bb["ymax"] + clr
@@ -415,13 +423,17 @@ def build_print3d_enclosure(
                 cut_top = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, split_z - 1.0, z1)
                 top_solid = top_solid.cut(cut_top)
             else:
-                # PCIe FPC or other west top-side port -> bottom at 1.45 mm gives >= 0.20 mm corridor clearance & 1.30 mm web above J_SD!
+                # West top-side port: bottom at 1.45 mm preserves >= 1.30 mm web above bottom card slot;
+                # only notch top_shell when tight ceiling exceeds the seam skirt.
                 z0 = max(bt - 0.15, bb["zmin"] - 0.15)
-                z1 = max(split_z + 0.4, bb["zmax"] + clr)
+                z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
                 cut_bot = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, z0, split_z + lip_h + 2.0)
                 bot_solid = bot_solid.cut(cut_bot)
-                cut_top = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, split_z - 1.0, z1)
-                top_solid = top_solid.cut(cut_top)
+                cut_top_applied = z1 > split_z + 0.35 or (bb["zmax"] + 0.45 > split_z + 0.15 and z1 > split_z + 0.15)
+                if cut_top_applied:
+                    cut_top = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, split_z - 1.0, z1)
+                    top_solid = top_solid.cut(cut_top)
+                z1 = z1 if cut_top_applied else split_z + 0.15
             port_records.append({"port_id": pid, "direction": direction, "opening_y": [round(y0, 3), round(y1, 3)], "opening_z": [round(z0, 3), round(z1, 3)]})
 
         elif direction == "top":

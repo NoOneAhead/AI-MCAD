@@ -269,19 +269,20 @@ def _build_four_flange_tray(
     cutout_owners: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for side, items in flange_cutouts.items():
         for fc in items:
-            z0, z1 = fc["z0"], fc["z1"]
             owner = _find_owner_seg(side, fc["s0"], fc["s1"])
             if owner is None:
                 continue
             out_c = owner["out_coord"]
             sgn = owner["sign"]
-            if side in ("west", "east"):
-                x_lo_c, x_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
-                c3 = make_box(x_lo_c, x_hi_c, fc["s0"], fc["s1"], z0, z1)
-            else:
-                y_lo_c, y_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
-                c3 = make_box(fc["s0"], fc["s1"], y_lo_c, y_hi_c, z0, z1)
-            solid = solid.cut(c3)
+            rects = fc.get("rects") or [(fc["s0"], fc["s1"], fc["z0"], fc["z1"])]
+            for rs0, rs1, z0, z1 in rects:
+                if side in ("west", "east"):
+                    x_lo_c, x_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
+                    c3 = make_box(x_lo_c, x_hi_c, rs0, rs1, z0, z1)
+                else:
+                    y_lo_c, y_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
+                    c3 = make_box(rs0, rs1, y_lo_c, y_hi_c, z0, z1)
+                solid = solid.cut(c3)
             cutout_owners.append((side, fc, owner))
 
     # --- 2. EXACT SYNCHRONIZED 1:1 K-FACTOR FLAT PATTERN (2D SHAPELY) ---
@@ -382,24 +383,33 @@ def _build_four_flange_tray(
             )
 
     for side, fc, owner in cutout_owners:
-        if fold_direction > 0:
-            d0 = max(0.0, fc["z0"] - z_bend_axis)
-            d1 = min(flat_flange_ext, fc["z1"] - z_bend_axis)
-        else:
-            d0 = max(0.0, z_bend_axis - fc["z1"])
-            d1 = min(flat_flange_ext, z_bend_axis - fc["z0"])
-        if d1 - d0 <= 0.1:
-            continue
-        is_open = d1 >= flat_flange_ext - 0.05
+        rects = fc.get("rects") or [(fc["s0"], fc["s1"], fc["z0"], fc["z1"])]
         tan_c = owner["tangent_coord"]
-        if side == "west":
-            poly = sbox(tan_c - ba - d1, fc["s0"], tan_c - ba - d0, fc["s1"])
-        elif side == "east":
-            poly = sbox(tan_c + ba + d0, fc["s0"], tan_c + ba + d1, fc["s1"])
-        elif side == "south":
-            poly = sbox(fc["s0"], tan_c - ba - d1, fc["s1"], tan_c - ba - d0)
-        else:
-            poly = sbox(fc["s0"], tan_c + ba + d0, fc["s1"], tan_c + ba + d1)
+        sub_polys: list[Polygon] = []
+        is_open = False
+        for rs0, rs1, z0, z1 in rects:
+            if fold_direction > 0:
+                d0 = max(0.0, z0 - z_bend_axis)
+                d1 = min(flat_flange_ext, z1 - z_bend_axis)
+            else:
+                d0 = max(0.0, z_bend_axis - z1)
+                d1 = min(flat_flange_ext, z_bend_axis - z0)
+            if d1 - d0 <= 0.1:
+                continue
+            if d1 >= flat_flange_ext - 0.05:
+                is_open = True
+            if side == "west":
+                sub_polys.append(sbox(tan_c - ba - d1, rs0, tan_c - ba - d0, rs1))
+            elif side == "east":
+                sub_polys.append(sbox(tan_c + ba + d0, rs0, tan_c + ba + d1, rs1))
+            elif side == "south":
+                sub_polys.append(sbox(rs0, tan_c - ba - d1, rs1, tan_c - ba - d0))
+            else:
+                sub_polys.append(sbox(rs0, tan_c + ba + d0, rs1, tan_c + ba + d1))
+
+        if not sub_polys:
+            continue
+        poly = sub_polys[0] if len(sub_polys) == 1 else unary_union(sub_polys).buffer(0)
 
         if is_open:
             outer_poly = outer_poly.difference(poly.buffer(0.001))
@@ -591,7 +601,8 @@ def build_sheet_metal_enclosure(
 
     # --- Base & Cover shared flush outer bounds (single 1.0 mm wall, SM-03 computed per side!) ---
     base_z_outer = -bot_clr - t
-    base_z_top = min(bt - 0.3, base_z_outer + base_flange_h)
+    # Keep bottom-side card slots tight (<= 1.05 mm top gap under cover seam) while leaving >= 5 mm base flange.
+    base_z_top = min(bt - 0.75, base_z_outer + base_flange_h)
     base_flange_h = round(base_z_top - base_z_outer, 3)
 
     cov_z_inner = max_top_z + top_clr
@@ -678,15 +689,32 @@ def build_sheet_metal_enclosure(
         if not items:
             continue
         items.sort(key=lambda x: x[1])
-        merged: list[tuple[list[str], float, float, float, float]] = []
-        for pid, s0, s1, z0, z1 in items:
-            if merged and (s0 - merged[-1][2]) < 1.8:
-                pids, ps0, ps1, pz0, pz1 = merged[-1]
-                merged[-1] = (pids + [pid], min(ps0, s0), max(ps1, s1), min(pz0, z0), max(pz1, z1))
+        groups: list[list[tuple[str, float, float, float, float]]] = []
+        for item in items:
+            if groups and (item[1] - groups[-1][-1][2]) < 1.8:
+                groups[-1].append(item)
             else:
-                merged.append(([pid], s0, s1, z0, z1))
-        for pids, s0, s1, z0, z1 in merged:
-            cov_flange_cutouts[side].append({"id": "+".join(pids), "s0": s0, "s1": s1, "z0": z0, "z1": z1})
+                groups.append([item])
+        for grp in groups:
+            # Stepped-ceiling merge: each port retains its own tight z1, while only narrow (< 1.8 mm)
+            # inter-port pillar gaps are removed up to the lower neighbor's ceiling.
+            rects: list[tuple[float, float, float, float]] = []
+            for k, (_, rs0, rs1, rz0, rz1) in enumerate(grp):
+                if k > 0:
+                    _, _, ps1, pz0, pz1 = grp[k - 1]
+                    if rs0 > ps1:
+                        rects.append((ps1 - 0.01, rs0 + 0.01, min(pz0, rz0), min(pz1, rz1)))
+                rects.append((rs0, rs1, rz0, rz1))
+            cov_flange_cutouts[side].append(
+                {
+                    "id": "+".join(x[0] for x in grp),
+                    "s0": min(x[1] for x in grp),
+                    "s1": max(x[2] for x in grp),
+                    "z0": min(x[3] for x in grp),
+                    "z1": max(x[4] for x in grp),
+                    "rects": rects,
+                }
+            )
 
     merged_top: list[tuple[list[str], float, float, float, float]] = []
     for pid, x0, x1, y0, y1 in cov_top_rects:
