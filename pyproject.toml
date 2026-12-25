@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-mcad"
+version = "0.1.0"
+description = "AI-native declarative 2D/3D mechanical CAD, real DFM, and electromechanical verification kernel"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "cadquery>=2.4",
+    "ezdxf>=1.3",
+    "trimesh>=4.0",
+    "shapely>=2.0",
+    "numpy>=1.26",
+    "mcp>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+ai-mcad = "ai_mcad.__main__:main"
+ai-mcad-mcp = "ai_mcad.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["ai_mcad*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

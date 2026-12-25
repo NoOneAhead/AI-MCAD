@@ -1,0 +1,378 @@
+"""Shared OpenCASCADE / CadQuery B-Rep utilities, PCB assembly builder, and CAD exporters."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import cadquery as cq
+import ezdxf
+import numpy as np
+import trimesh
+from OCP.Bnd import Bnd_Box
+from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepGProp import BRepGProp
+from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from OCP.GProp import GProp_GProps
+from OCP.HLRAlgo import HLRAlgo_Projector
+from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
+from OCP.TopAbs import TopAbs_EDGE
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS
+
+
+def make_box(xmin: float, xmax: float, ymin: float, ymax: float, zmin: float, zmax: float) -> cq.Solid:
+    dx, dy, dz = xmax - xmin, ymax - ymin, zmax - zmin
+    if dx <= 1e-6 or dy <= 1e-6 or dz <= 1e-6:
+        raise ValueError(f"Degenerate box dimensions: ({dx}, {dy}, {dz})")
+    return cq.Solid.makeBox(dx, dy, dz, cq.Vector(xmin, ymin, zmin))
+
+
+def make_rounded_box(
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+    zmin: float,
+    zmax: float,
+    radius: float,
+) -> cq.Solid:
+    """Create a vertical prism with rounded vertical corners in XY."""
+    dx, dy, dz = xmax - xmin, ymax - ymin, zmax - zmin
+    if dx <= 1e-6 or dy <= 1e-6 or dz <= 1e-6:
+        raise ValueError(f"Degenerate rounded box dimensions: ({dx}, {dy}, {dz})")
+    r = min(radius, dx * 0.49, dy * 0.49)
+    cx, cy = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
+    if r <= 1e-5:
+        return make_box(xmin, xmax, ymin, ymax, zmin, zmax)
+    wp = (
+        cq.Workplane("XY")
+        .workplane(offset=zmin)
+        .center(cx, cy)
+        .sketch()
+        .rect(dx, dy)
+        .vertices()
+        .fillet(r)
+        .finalize()
+        .extrude(dz)
+    )
+    solids = wp.solids().vals()
+    if len(solids) != 1:
+        raise RuntimeError(f"Expected 1 solid from make_rounded_box, got {len(solids)}")
+    return solids[0]
+
+
+def make_cylinder(x: float, y: float, zmin: float, zmax: float, radius: float) -> cq.Solid:
+    dz = zmax - zmin
+    if dz <= 1e-6 or radius <= 1e-6:
+        raise ValueError(f"Degenerate cylinder: r={radius}, dz={dz}")
+    return cq.Solid.makeCylinder(radius, dz, cq.Vector(x, y, zmin), cq.Vector(0, 0, 1))
+
+
+def solid_volume_mm3(shape: cq.Shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape.wrapped, props)
+    return float(props.Mass())
+
+
+def solid_bbox_mm(shape: cq.Shape) -> dict[str, float]:
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape.wrapped, box, True, False)
+    xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
+    return {
+        "xmin": round(float(xmin), 4),
+        "xmax": round(float(xmax), 4),
+        "ymin": round(float(ymin), 4),
+        "ymax": round(float(ymax), 4),
+        "zmin": round(float(zmin), 4),
+        "zmax": round(float(zmax), 4),
+    }
+
+
+def shape_to_trimesh(shape: cq.Shape, tolerance: float = 0.05, angular_tolerance: float = 0.15) -> trimesh.Trimesh:
+    """Tessellate an OpenCASCADE Shape into a clean trimesh.Trimesh."""
+    verts, tris = shape.tessellate(tolerance, angular_tolerance)
+    v_arr = np.array([[v.x, v.y, v.z] for v in verts], dtype=np.float64)
+    f_arr = np.array(tris, dtype=np.int64)
+    mesh = trimesh.Trimesh(vertices=v_arr, faces=f_arr, process=True)
+    # Merge vertices within OCCT tessellation seam tolerance so watertightness is true
+    mesh.merge_vertices(merge_tex=False, merge_norm=False)
+    trimesh.repair.fix_normals(mesh)
+    return mesh
+
+
+def export_step(shape: cq.Shape | cq.Compound, path: str | Path) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cq.exporters.export(shape, str(out), exportType="STEP")
+    return out
+
+
+def export_stl(shape: cq.Shape, path: str | Path, tolerance: float = 0.05) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    mesh = shape_to_trimesh(shape, tolerance=tolerance)
+    mesh.export(str(out), file_type="stl")
+    return out
+
+
+def export_3mf(named_shapes: dict[str, cq.Shape], path: str | Path, tolerance: float = 0.05) -> Path:
+    """Export one or more named B-Rep solids into a valid multi-body 3MF package."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    scene = trimesh.Scene()
+    for name, shp in named_shapes.items():
+        mesh = shape_to_trimesh(shp, tolerance=tolerance)
+        scene.add_geometry(mesh, node_name=name, geom_name=name)
+    scene.export(str(out), file_type="3mf")
+    return out
+
+
+def build_pcb_brep(contract: dict[str, Any]) -> dict[str, Any]:
+    """Build exact OpenCASCADE B-Rep solids for the PCB substrate (with NPTH holes) and all components."""
+    board = contract["board"]
+    bw = float(board["width_mm"])
+    bh = float(board["height_mm"])
+    bt = float(board["thickness_mm"])
+
+    # Board substrate with actual NPTH mounting holes drilled through
+    pcb_wp = cq.Workplane("XY").box(bw, bh, bt, centered=(False, False, False))
+    for mh in contract.get("mounting_holes", []):
+        hole_cyl = make_cylinder(mh["x_mm"], mh["y_mm"], -0.5, bt + 0.5, mh["diameter_mm"] / 2.0)
+        pcb_wp = pcb_wp.cut(cq.Workplane(obj=hole_cyl))
+    substrate_solid = pcb_wp.solids().val()
+
+    component_solids: dict[str, cq.Solid] = {}
+    for comp in contract.get("components", []):
+        bb = comp["bbox_mm"]
+        component_solids[comp["id"]] = make_box(
+            bb["xmin"], bb["xmax"], bb["ymin"], bb["ymax"], bb["zmin"], bb["zmax"]
+        )
+
+    all_solids = [substrate_solid, *component_solids.values()]
+    compound = cq.Compound.makeCompound(all_solids)
+    return {
+        "substrate": substrate_solid,
+        "components": component_solids,
+        "compound": compound,
+    }
+
+
+def _extract_hlr_segments(
+    shape: cq.Shape,
+    view_dir: tuple[float, float, float],
+    x_dir: tuple[float, float, float],
+    sample_step: float = 0.4,
+) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+    """Run OpenCASCADE HLRBRep_Algo to project visible & hidden 2D curves onto a view plane."""
+    hlr = HLRBRep_Algo()
+    hlr.Add(shape.wrapped)
+    ax2 = gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(*view_dir), gp_Dir(*x_dir))
+    projector = HLRAlgo_Projector(ax2)
+    hlr.Projector(projector)
+    hlr.Update()
+    hlr.Hide()
+
+    hlr_shapes = HLRBRep_HLRToShape(hlr)
+
+    def _compound_to_polylines(comp) -> list[list[tuple[float, float]]]:
+        if comp is None or comp.IsNull():
+            return []
+        polylines: list[list[tuple[float, float]]] = []
+        exp = TopExp_Explorer(comp, TopAbs_EDGE)
+        while exp.More():
+            edge = TopoDS.Edge_s(exp.Current())
+            try:
+                adaptor = BRepAdaptor_Curve(edge)
+                u0, u1 = adaptor.FirstParameter(), adaptor.LastParameter()
+                if not (math.isfinite(u0) and math.isfinite(u1)) or abs(u1 - u0) < 1e-7:
+                    exp.Next()
+                    continue
+                ctype = adaptor.GetType()
+                if ctype == GeomAbs_Line:
+                    p0, p1 = adaptor.Value(u0), adaptor.Value(u1)
+                    polylines.append([(p0.X(), p0.Y()), (p1.X(), p1.Y())])
+                else:
+                    n = 24 if ctype == GeomAbs_Circle else max(8, min(48, int(abs(u1 - u0) / sample_step) + 8))
+                    pts = []
+                    for i in range(n + 1):
+                        u = u0 + (u1 - u0) * (i / n)
+                        p = adaptor.Value(u)
+                        pts.append((p.X(), p.Y()))
+                    if len(pts) >= 2:
+                        polylines.append(pts)
+            except Exception:
+                pass
+            exp.Next()
+        return polylines
+
+    visible: list[list[tuple[float, float]]] = []
+    hidden: list[list[tuple[float, float]]] = []
+    for getter in (hlr_shapes.VCompound, hlr_shapes.OutLineVCompound):
+        visible.extend(_compound_to_polylines(getter()))
+    for getter in (hlr_shapes.HCompound, hlr_shapes.OutLineHCompound):
+        hidden.extend(_compound_to_polylines(getter()))
+    return visible, hidden
+
+
+def _normalize_polylines(
+    vis: list[list[tuple[float, float]]],
+    hid: list[list[tuple[float, float]]],
+) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]], float, float]:
+    all_pts = [p for pl in (vis + hid) for p in pl]
+    if not all_pts:
+        return [], [], 0.0, 0.0
+    xs = [p[0] for p in all_pts]
+    ys = [p[1] for p in all_pts]
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+
+    def shift(pls):
+        return [[(x - xmin, y - ymin) for (x, y) in pl] for pl in pls]
+
+    return shift(vis), shift(hid), xmax - xmin, ymax - ymin
+
+
+def export_orthographic_drawing(
+    shape: cq.Shape,
+    dxf_path: str | Path,
+    svg_path: str | Path,
+    title: str,
+    material: str,
+    callouts: list[str] | None = None,
+) -> dict[str, Any]:
+    """Export real OpenCASCADE HLR 3-view orthographic engineering drawing to DXF and SVG."""
+    views_spec = [
+        ("TOP VIEW (+Z)", (0, 0, 1), (1, 0, 0)),
+        ("BOTTOM VIEW (-Z)", (0, 0, -1), (1, 0, 0)),
+        ("FRONT VIEW (-Y)", (0, -1, 0), (1, 0, 0)),
+        ("RIGHT VIEW (+X)", (1, 0, 0), (0, 1, 0)),
+    ]
+    projected = []
+    for label, vdir, xdir in views_spec:
+        vis, hid = _extract_hlr_segments(shape, vdir, xdir)
+        vis_n, hid_n, vw, vh = _normalize_polylines(vis, hid)
+        projected.append((label, vis_n, hid_n, vw, vh))
+
+    # Arrange in 2x2 grid with clean margin
+    margin = 18.0
+    gap = 24.0
+    col0_w = max(projected[0][3], projected[2][3])
+    col1_w = max(projected[1][3], projected[3][3])
+    row0_h = max(projected[0][4], projected[1][4])
+    row1_h = max(projected[2][4], projected[3][4])
+
+    sheet_w = margin * 2 + col0_w + gap + col1_w
+    sheet_h = margin * 2 + row0_h + gap + row1_h + 28.0  # extra space for title block
+
+    offsets = [
+        (margin, margin + row1_h + gap + 24.0),  # Top view (upper-left)
+        (margin + col0_w + gap, margin + row1_h + gap + 24.0),  # Bottom view (upper-right)
+        (margin, margin + 24.0),  # Front view (lower-left)
+        (margin + col0_w + gap, margin + 24.0),  # Right view (lower-right)
+    ]
+
+    # --- DXF Output ---
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4  # mm
+    msp = doc.modelspace()
+    doc.layers.add("VISIBLE", color=7)
+    doc.layers.add("HIDDEN", color=8, linetype="DASHED")
+    doc.layers.add("DIMENSIONS", color=3)
+    doc.layers.add("TITLEBLOCK", color=5)
+
+    # Border & title block
+    msp.add_lwpolyline(
+        [(0, 0), (sheet_w, 0), (sheet_w, sheet_h), (0, sheet_h), (0, 0)],
+        dxfattribs={"layer": "TITLEBLOCK"},
+    )
+    msp.add_line((0, 20.0), (sheet_w, 20.0), dxfattribs={"layer": "TITLEBLOCK"})
+    msp.add_text(
+        f"{title}  |  MAT: {material}  |  UNITS: mm  |  TOL: ±0.05",
+        height=3.2,
+        dxfattribs={"layer": "TITLEBLOCK", "insert": (6.0, 13.0)},
+    )
+    note_line = "  |  ".join(callouts or [])
+    if note_line:
+        msp.add_text(
+            note_line[:180],
+            height=2.2,
+            dxfattribs={"layer": "DIMENSIONS", "insert": (6.0, 5.0)},
+        )
+
+    bb = solid_bbox_mm(shape)
+    overall_dx = bb["xmax"] - bb["xmin"]
+    overall_dy = bb["ymax"] - bb["ymin"]
+    overall_dz = bb["zmax"] - bb["zmin"]
+
+    svg_lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {sheet_w:.2f} {sheet_h:.2f}" '
+        f'width="{sheet_w * 3:.0f}" height="{sheet_h * 3:.0f}" style="background:#0f172a">',
+        '<style>'
+        '.vis{fill:none;stroke:#e2e8f0;stroke-width:0.35;stroke-linecap:round}'
+        '.hid{fill:none;stroke:#64748b;stroke-width:0.2;stroke-dasharray:1.2,0.8}'
+        '.dim{fill:#38bdf8;font-family:monospace;font-size:3px}'
+        '.hdr{fill:#f8fafc;font-family:sans-serif;font-size:3.5px;font-weight:bold}'
+        '.box{fill:none;stroke:#334155;stroke-width:0.4}'
+        '</style>',
+        f'<rect class="box" x="1" y="1" width="{sheet_w - 2:.2f}" height="{sheet_h - 2:.2f}"/>',
+        f'<line class="box" x1="1" y1="{sheet_h - 20:.2f}" x2="{sheet_w - 1:.2f}" y2="{sheet_h - 20:.2f}"/>',
+        f'<text class="hdr" x="6" y="{sheet_h - 12:.2f}">{title} | {material} | {overall_dx:.2f} x {overall_dy:.2f} x {overall_dz:.2f} mm</text>',
+    ]
+    if note_line:
+        svg_lines.append(
+            f'<text class="dim" x="6" y="{sheet_h - 5:.2f}">{note_line[:160]}</text>'
+        )
+
+    total_vis_edges = 0
+    total_hid_edges = 0
+    for (label, vis_n, hid_n, vw, vh), (ox, oy) in zip(projected, offsets):
+        total_vis_edges += len(vis_n)
+        total_hid_edges += len(hid_n)
+        # View label & overall dimension callout
+        msp.add_text(
+            f"{label} ({vw:.2f} x {vh:.2f} mm)",
+            height=2.6,
+            dxfattribs={"layer": "DIMENSIONS", "insert": (ox, oy - 5.5)},
+        )
+        svg_lines.append(
+            f'<text class="dim" x="{ox:.2f}" y="{sheet_h - (oy - 4.5):.2f}">{label} ({vw:.2f} x {vh:.2f} mm)</text>'
+        )
+        for pl in hid_n:
+            pts = [(ox + x, oy + y) for (x, y) in pl]
+            if len(pts) == 2:
+                msp.add_line(pts[0], pts[1], dxfattribs={"layer": "HIDDEN"})
+            else:
+                msp.add_lwpolyline(pts, dxfattribs={"layer": "HIDDEN"})
+            spts = " ".join(f"{x:.2f},{sheet_h - y:.2f}" for (x, y) in pts)
+            svg_lines.append(f'<polyline class="hid" points="{spts}"/>')
+        for pl in vis_n:
+            pts = [(ox + x, oy + y) for (x, y) in pl]
+            if len(pts) == 2:
+                msp.add_line(pts[0], pts[1], dxfattribs={"layer": "VISIBLE"})
+            else:
+                msp.add_lwpolyline(pts, dxfattribs={"layer": "VISIBLE"})
+            spts = " ".join(f"{x:.2f},{sheet_h - y:.2f}" for (x, y) in pts)
+            svg_lines.append(f'<polyline class="vis" points="{spts}"/>')
+
+    svg_lines.append("</svg>")
+
+    dxf_out = Path(dxf_path)
+    dxf_out.parent.mkdir(parents=True, exist_ok=True)
+    doc.saveas(str(dxf_out))
+
+    svg_out = Path(svg_path)
+    svg_out.parent.mkdir(parents=True, exist_ok=True)
+    svg_out.write_text("\n".join(svg_lines), encoding="utf-8")
+
+    return {
+        "dxf_path": str(dxf_out),
+        "svg_path": str(svg_out),
+        "sheet_mm": [round(sheet_w, 2), round(sheet_h, 2)],
+        "visible_curves": total_vis_edges,
+        "hidden_curves": total_hid_edges,
+        "overall_bbox_mm": [round(overall_dx, 3), round(overall_dy, 3), round(overall_dz, 3)],
+    }

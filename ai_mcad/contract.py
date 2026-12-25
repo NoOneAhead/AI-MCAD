@@ -1,0 +1,664 @@
+"""Universal PCB Mechanical Contract Extractor for AI-EDA design.json files.
+
+Extracts board outline, nominal stackup thickness, mounting holes (NPTH),
+real 3D component envelopes, directional port interfaces, height limits,
+thermal targets, and RF keepout windows into a deterministic SHA256-sealed
+``mechanical_contract.json``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+CONTRACT_SCHEMA = "ai-mcad/mechanical-contract/1.0"
+
+# Semantic classification tokens (vendor/board agnostic)
+_TOP_ENTRY_TOKENS = (
+    "GPIO",
+    "MIPI",
+    "CSI",
+    "DSI",
+    "JST_SH",
+    "JST-SH",
+    "FAN",
+    "UART",
+    "SWD",
+    "JTAG",
+    "PINHDR",
+    "HEADER",
+    "SHROUDED",
+    "POE",
+    "RTC_BAT",
+    "TSW",
+)
+_EDGE_CONNECTOR_TOKENS = (
+    "RJ45",
+    "ETH",
+    "USB",
+    "HDMI",
+    "MICROSD",
+    "SD_CARD",
+    "SDCARD",
+    "PCIE",
+    "FPC",
+    "JACK",
+    "BARREL",
+    "DC_IN",
+    "SMA",
+    "COAX",
+    "DB9",
+    "SFP",
+    "DISPLAYPORT",
+    "VGA",
+    "RS485",
+    "TERM_BLK",
+    "TERMINAL",
+)
+_BUTTON_TOKENS = ("TACT", "BTN", "BUTTON", "SW_", "SWITCH", "KEY", "B3U")
+_LED_TOKENS = ("LED", "D_PWR", "D_ACT", "D_STAT", "D_USR", "INDICATOR")
+_PRIMARY_THERMAL_TOKENS = (
+    "SOC",
+    "CPU",
+    "MPU",
+    "MCU",
+    "STM32",
+    "APU",
+    "GPU",
+    "FPGA",
+    "ASIC",
+    "DRAM",
+    "LPDDR",
+    "DDR",
+    "SDRAM",
+    "BCM27",
+    "RK35",
+    "IHS",
+)
+_SECONDARY_THERMAL_TOKENS = (
+    "PMIC",
+    "BUCK",
+    "TPS62",
+    "TPS54",
+    "MP23",
+    "PHY",
+    "DP838",
+    "HUB",
+    "USB25",
+    "MOSFET",
+    "LDO",
+)
+_RF_TOKENS = (
+    "RF_SHIELD",
+    "WIFI",
+    "WLAN",
+    "CYW43",
+    "ESP32",
+    "ESP82",
+    "NRF5",
+    "BLE",
+    "BLUETOOTH",
+    "LORA",
+    "SX12",
+    "GNSS",
+    "GPS",
+    "ANTENNA",
+    "RF_CAN",
+    "U_RF",
+)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def compute_contract_sha256(contract: dict[str, Any]) -> str:
+    payload = {k: v for k, v in contract.items() if k != "contract_sha256"}
+    return _sha256_bytes(canonical_json_bytes(payload))
+
+
+def verify_contract_sha256(contract: dict[str, Any]) -> bool:
+    expected = contract.get("contract_sha256")
+    if not isinstance(expected, str) or len(expected) != 64:
+        return False
+    return compute_contract_sha256(contract) == expected
+
+
+def _round4(v: float) -> float:
+    return round(float(v), 4)
+
+
+def _extract_board_thickness_mm(design: dict[str, Any]) -> tuple[float, str]:
+    laminate = design.get("laminate")
+    if isinstance(laminate, dict) and isinstance(laminate.get("nominal_board_um"), (int, float)):
+        return _round4(laminate["nominal_board_um"] / 1000.0), "laminate.nominal_board_um"
+    board = design.get("board", {})
+    copper = board.get("copper") or []
+    dielectric = board.get("dielectric") or []
+    if copper or dielectric:
+        total_um = sum(float(x) for x in copper) + sum(float(x) for x in dielectric)
+        if total_um > 0:
+            return _round4(total_um / 1000.0), "sum(copper)+sum(dielectric)"
+    return 1.6, "default_1.6mm"
+
+
+def _extract_mounting_holes(board: dict[str, Any]) -> list[dict[str, Any]]:
+    holes: list[dict[str, Any]] = []
+    raw_npth = board.get("npth") or []
+    for idx, item in enumerate(raw_npth):
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            pos, dia = item
+            x_mm = _round4(float(pos[0]) / 1000.0)
+            y_mm = _round4(float(pos[1]) / 1000.0)
+            dia_mm = _round4(float(dia) / 1000.0)
+        elif isinstance(item, dict):
+            at = item.get("at") or [item.get("x_um", 0.0), item.get("y_um", 0.0)]
+            x_mm = _round4(float(at[0]) / 1000.0)
+            y_mm = _round4(float(at[1]) / 1000.0)
+            dia_mm = _round4(float(item.get("diameter_um", item.get("dia_um", 2750.0))) / 1000.0)
+        else:
+            continue
+        holes.append(
+            {
+                "id": f"MH{idx + 1}",
+                "x_mm": x_mm,
+                "y_mm": y_mm,
+                "diameter_mm": dia_mm,
+                "plated": False,
+            }
+        )
+    return holes
+
+
+def _part_bbox_mm(part: dict[str, Any], board_thickness_mm: float) -> dict[str, float]:
+    cx = float(part["at"][0]) / 1000.0
+    cy = float(part["at"][1]) / 1000.0
+    pkg = part.get("package") or {}
+    body = pkg.get("body") or [1000.0, 1000.0]
+    bw = float(body[0]) / 1000.0
+    bh = float(body[1]) / 1000.0
+    rot_deg = float(part.get("rot", 0.0)) % 360.0
+
+    # Exact bounding box of rotated rectangle
+    if abs(rot_deg % 180.0) < 1e-6:
+        dx, dy = bw, bh
+    elif abs((rot_deg % 180.0) - 90.0) < 1e-6:
+        dx, dy = bh, bw
+    else:
+        rad = math.radians(rot_deg)
+        c, s = abs(math.cos(rad)), abs(math.sin(rad))
+        dx = bw * c + bh * s
+        dy = bw * s + bh * c
+
+    h_um = pkg.get("height")
+    h_mm = float(h_um) / 1000.0 if isinstance(h_um, (int, float)) and h_um > 0 else 1.0
+    is_bottom = bool(part.get("bottom", False))
+    if is_bottom:
+        zmin, zmax = -h_mm, 0.0
+    else:
+        zmin, zmax = board_thickness_mm, board_thickness_mm + h_mm
+
+    return {
+        "xmin": _round4(cx - dx / 2.0),
+        "xmax": _round4(cx + dx / 2.0),
+        "ymin": _round4(cy - dy / 2.0),
+        "ymax": _round4(cy + dy / 2.0),
+        "zmin": _round4(zmin),
+        "zmax": _round4(zmax),
+        "cx": _round4(cx),
+        "cy": _round4(cy),
+        "dx": _round4(dx),
+        "dy": _round4(dy),
+        "dz": _round4(h_mm),
+    }
+
+
+def _tokens_match(text: str, tokens: tuple[str, ...]) -> bool:
+    u = text.upper()
+    return any(tok in u for tok in tokens)
+
+
+def _classify_part(
+    part: dict[str, Any],
+    bbox: dict[str, float],
+    board_w: float,
+    board_h: float,
+) -> tuple[str | None, str | None, str | None]:
+    """Return (port_category, access_direction, special_role).
+
+    port_category: 'shielded_io' | 'ribbon_fpc' | 'card_slot' | 'header' | 'button' | 'led' | None
+    access_direction: 'east' | 'west' | 'north' | 'south' | 'top' | 'bottom' | None
+    special_role: 'thermal_primary' | 'thermal_secondary' | 'rf_keepout' | None
+    """
+    pid = str(part.get("id", ""))
+    mpn = str(part.get("mpn", ""))
+    pkg = part.get("package") or {}
+    kind = str(pkg.get("kind", ""))
+    src = pkg.get("source") or {}
+    is_bottom = bool(part.get("bottom", False))
+    combined = f"{pid} {mpn} {kind}"
+
+    pid_u = pid.upper()
+    leaf = pid_u.rsplit("_", 1)[-1]
+    is_passive = (
+        pid_u.startswith(("C_", "R_", "L_", "FB_", "RN_", "TP_"))
+        or (len(leaf) >= 2 and leaf[0] in ("C", "R", "L") and leaf[1].isdigit())
+        or kind.upper().startswith(("C0", "C1", "R0", "R1", "IND"))
+    )
+    is_ic = (
+        pid_u.startswith(("U_", "IC"))
+        or (len(leaf) >= 2 and leaf[0] == "U" and leaf[1].isdigit())
+    )
+
+    # Special thermal / RF roles
+    special_role: str | None = None
+    if not is_passive and _tokens_match(combined, _RF_TOKENS):
+        special_role = "rf_keepout"
+    elif not is_passive and _tokens_match(combined, _PRIMARY_THERMAL_TOKENS) and (bbox["dx"] * bbox["dy"] >= 35.0):
+        special_role = "thermal_primary"
+    elif is_ic and _tokens_match(combined, _SECONDARY_THERMAL_TOKENS):
+        special_role = "thermal_secondary"
+
+    # Edge distances
+    edge_dists = {
+        "west": bbox["xmin"],
+        "east": board_w - bbox["xmax"],
+        "south": bbox["ymin"],
+        "north": board_h - bbox["ymax"],
+    }
+    nearest_edge, nearest_dist = min(edge_dists.items(), key=lambda kv: kv[1])
+
+    # Determine if this part is an external / user-accessible interface
+    is_connector_flag = bool(src.get("connector", False))
+    is_ref_conn = (
+        pid_u.startswith(("J_", "P_", "CON", "CN", "X_", "HDR"))
+        or (len(leaf) >= 2 and leaf[0] in ("J", "P") and leaf[1].isdigit())
+    )
+    is_btn = not is_passive and not is_ic and (
+        _tokens_match(combined, _BUTTON_TOKENS)
+        or (len(leaf) >= 2 and leaf[0] == "S" and leaf[1].isdigit())
+    )
+    is_led = not is_passive and not is_ic and _tokens_match(combined, _LED_TOKENS)
+
+    if is_btn:
+        direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
+        return "button", direction, special_role
+
+    if is_led:
+        direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
+        return "led", direction, special_role
+
+    if is_connector_flag or is_ref_conn or (not is_ic and not is_passive and _tokens_match(combined, _EDGE_CONNECTOR_TOKENS)):
+        if _tokens_match(combined, ("MICROSD", "SD_CARD", "SDCARD")):
+            direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
+            return "card_slot", direction, special_role
+
+        if _tokens_match(combined, ("PCIE",)):
+            direction = nearest_edge if nearest_dist <= 5.0 else "top"
+            return "ribbon_fpc", direction, special_role
+
+        if _tokens_match(combined, _TOP_ENTRY_TOKENS) and not is_connector_flag:
+            cat = "ribbon_fpc" if _tokens_match(combined, ("FPC", "ZIF", "CSI", "DSI")) else "header"
+            return cat, ("bottom" if is_bottom else "top"), special_role
+
+        if is_connector_flag or nearest_dist <= 4.0:
+            cat = "shielded_io" if (is_connector_flag or _tokens_match(combined, ("USB", "HDMI", "RJ45", "ETH"))) else "header"
+            return cat, nearest_edge, special_role
+
+        return "header", ("bottom" if is_bottom else "top"), special_role
+
+    return None, None, special_role
+
+
+def _default_port_clearance(category: str) -> float:
+    return {
+        "shielded_io": 0.8,
+        "ribbon_fpc": 1.0,
+        "card_slot": 1.0,
+        "header": 1.0,
+        "button": 0.5,
+        "led": 0.5,
+    }.get(category, 0.8)
+
+
+def extract_mechanical_contract(
+    design_path: str | Path,
+    output_path: str | Path | None = None,
+    companion_step_path: str | Path | None = None,
+    companion_glb_path: str | Path | None = None,
+    thermal_budget_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Extract a universal mechanical contract from an AI-EDA ``design.json``."""
+    design_file = Path(design_path).resolve()
+    raw_bytes = design_file.read_bytes()
+    source_sha256 = _sha256_bytes(raw_bytes)
+    design = json.loads(raw_bytes.decode("utf-8"))
+
+    # Optional sibling thermal_power_budget.json ingestion with strict SHA256 lock
+    budget_data: dict[str, Any] | None = None
+    detected_budget_path: str | None = None
+    detected_budget_sha256: str | None = None
+    budget_primary: dict[str, dict[str, Any]] = {}
+    budget_secondary: dict[str, dict[str, Any]] = {}
+
+    if thermal_budget_path is not None:
+        if str(thermal_budget_path).strip():
+            bp = Path(thermal_budget_path).resolve()
+            if not bp.exists():
+                raise ValueError(f"Thermal power budget file not found: {bp}")
+            raw_budget = bp.read_bytes()
+            detected_budget_path = str(bp)
+            detected_budget_sha256 = _sha256_bytes(raw_budget)
+            budget_data = json.loads(raw_budget.decode("utf-8"))
+    else:
+        sibling_bp = design_file.parent / "thermal_power_budget.json"
+        if sibling_bp.is_file():
+            raw_budget = sibling_bp.read_bytes()
+            detected_budget_path = str(sibling_bp.resolve())
+            detected_budget_sha256 = _sha256_bytes(raw_budget)
+            budget_data = json.loads(raw_budget.decode("utf-8"))
+
+    if budget_data is not None:
+        b_sha = str(budget_data.get("source_design_sha256") or "")
+        if b_sha != source_sha256:
+            raise ValueError(
+                f"Thermal power budget SHA256 mismatch: budget expects {b_sha[:12]}..., "
+                f"design.json is {source_sha256[:12]}..."
+            )
+        for src_entry in budget_data.get("primary_thermal_sources") or []:
+            ref = str(src_entry.get("ref") or "")
+            if ref:
+                budget_primary[ref] = src_entry
+        for src_entry in budget_data.get("secondary_thermal_sources") or []:
+            ref = str(src_entry.get("ref") or "")
+            if ref:
+                budget_secondary[ref] = src_entry
+
+    board = design.get("board")
+    if not isinstance(board, dict):
+        raise ValueError(f"Invalid AI-EDA design.json (missing 'board' object): {design_file}")
+
+    size_um = board.get("size")
+    if not (isinstance(size_um, list) and len(size_um) == 2):
+        raise ValueError(f"Invalid board.size in {design_file}: {size_um!r}")
+
+    board_w = _round4(float(size_um[0]) / 1000.0)
+    board_h = _round4(float(size_um[1]) / 1000.0)
+    board_t, thickness_source = _extract_board_thickness_mm(design)
+    mounting_holes = _extract_mounting_holes(board)
+
+    raw_parts = board.get("parts") or []
+    components: list[dict[str, Any]] = []
+    ports: list[dict[str, Any]] = []
+    thermal_sources: list[dict[str, Any]] = []
+    rf_keepouts: list[dict[str, Any]] = []
+
+    max_top_mm = 0.0
+    max_top_part = ""
+    max_bottom_mm = 0.0
+    max_bottom_part = ""
+    interior_max_top_mm = 0.0
+    interior_max_top_part = ""
+
+    for pt in raw_parts:
+        bbox = _part_bbox_mm(pt, board_t)
+        is_bottom = bool(pt.get("bottom", False))
+        pid = str(pt.get("id", ""))
+        mpn = str(pt.get("mpn", ""))
+        pkg = pt.get("package") or {}
+        kind = str(pkg.get("kind", ""))
+
+        port_cat, access_dir, special_role = _classify_part(pt, bbox, board_w, board_h)
+
+        comp_entry = {
+            "id": pid,
+            "mpn": mpn,
+            "package_kind": kind,
+            "side": "bottom" if is_bottom else "top",
+            "rotation_deg": float(pt.get("rot", 0.0)),
+            "bbox_mm": {k: bbox[k] for k in ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")},
+            "center_mm": [bbox["cx"], bbox["cy"], _round4((bbox["zmin"] + bbox["zmax"]) / 2.0)],
+            "size_mm": [bbox["dx"], bbox["dy"], bbox["dz"]],
+        }
+        components.append(comp_entry)
+
+        if is_bottom:
+            if bbox["dz"] > max_bottom_mm:
+                max_bottom_mm = bbox["dz"]
+                max_bottom_part = pid
+        else:
+            if bbox["dz"] > max_top_mm:
+                max_top_mm = bbox["dz"]
+                max_top_part = pid
+            # Interior component: at least 5 mm inside all four board edges
+            if (
+                bbox["xmin"] >= 5.0
+                and bbox["xmax"] <= board_w - 5.0
+                and bbox["ymin"] >= 5.0
+                and bbox["ymax"] <= board_h - 5.0
+            ):
+                if bbox["dz"] > interior_max_top_mm:
+                    interior_max_top_mm = bbox["dz"]
+                    interior_max_top_part = pid
+
+        if port_cat and access_dir:
+            if access_dir in ("east", "west"):
+                opening_wh = [bbox["dy"], bbox["dz"]]
+            elif access_dir in ("north", "south"):
+                opening_wh = [bbox["dx"], bbox["dz"]]
+            else:
+                opening_wh = [bbox["dx"], bbox["dy"]]
+
+            ports.append(
+                {
+                    "id": pid,
+                    "mpn": mpn,
+                    "package_kind": kind,
+                    "category": port_cat,
+                    "side": "bottom" if is_bottom else "top",
+                    "direction": access_dir,
+                    "bbox_mm": comp_entry["bbox_mm"],
+                    "opening_size_mm": [_round4(opening_wh[0]), _round4(opening_wh[1])],
+                    "recommended_clearance_mm": _default_port_clearance(port_cat),
+                }
+            )
+
+        # Thermal budget overrides/augments heuristic thermal classification when present
+        budget_info: dict[str, Any] | None = None
+        thermal_source_basis = "heuristic"
+        if pid in budget_primary:
+            special_role = "thermal_primary"
+            budget_info = budget_primary[pid]
+            thermal_source_basis = "thermal_power_budget"
+        elif pid in budget_secondary and special_role != "rf_keepout":
+            special_role = "thermal_secondary"
+            budget_info = budget_secondary[pid]
+            thermal_source_basis = "thermal_power_budget"
+
+        if special_role in ("thermal_primary", "thermal_secondary"):
+            # Inset contact zone by 0.5 mm inside package body to guarantee zero interference
+            # with closely adjacent decoupling capacitors or headers.
+            inset = min(0.5, bbox["dx"] * 0.1, bbox["dy"] * 0.1)
+            pad_gap = float((budget_info or {}).get("recommended_pad_gap_mm", 0.5))
+            t_entry: dict[str, Any] = {
+                "id": pid,
+                "mpn": mpn,
+                "package_kind": kind,
+                "priority": "primary" if special_role == "thermal_primary" else "secondary",
+                "source": thermal_source_basis,
+                "side": "bottom" if is_bottom else "top",
+                "bbox_mm": comp_entry["bbox_mm"],
+                "contact_zone_mm": {
+                    "xmin": _round4(bbox["xmin"] + inset),
+                    "xmax": _round4(bbox["xmax"] - inset),
+                    "ymin": _round4(bbox["ymin"] + inset),
+                    "ymax": _round4(bbox["ymax"] - inset),
+                },
+                "top_z_mm": bbox["zmax"] if not is_bottom else bbox["zmin"],
+                "recommended_thermal_pad_gap_mm": _round4(pad_gap),
+            }
+            if budget_info is not None:
+                if "tdp_nominal_w" in budget_info:
+                    t_entry["tdp_nominal_w"] = float(budget_info["tdp_nominal_w"])
+                if "estimated_loss_w" in budget_info:
+                    t_entry["estimated_loss_w"] = float(budget_info["estimated_loss_w"])
+                if "tj_max_c" in budget_info:
+                    t_entry["tj_max_c"] = float(budget_info["tj_max_c"])
+                if "recommended_pad_k_w_mk" in budget_info:
+                    t_entry["recommended_pad_k_w_mk"] = float(budget_info["recommended_pad_k_w_mk"])
+            thermal_sources.append(t_entry)
+
+        if special_role == "rf_keepout":
+            margin = 1.5
+            rf_keepouts.append(
+                {
+                    "id": pid,
+                    "mpn": mpn,
+                    "package_kind": kind,
+                    "side": "bottom" if is_bottom else "top",
+                    "bbox_mm": comp_entry["bbox_mm"],
+                    "recommended_margin_mm": margin,
+                    "keepout_window_mm": {
+                        "xmin": _round4(max(1.0, bbox["xmin"] - margin)),
+                        "xmax": _round4(min(board_w - 1.0, bbox["xmax"] + margin)),
+                        "ymin": _round4(max(1.0, bbox["ymin"] - margin)),
+                        "ymax": _round4(min(board_h - 1.0, bbox["ymax"] + margin)),
+                    },
+                    "reason": "Prevent metallic enclosure Faraday attenuation above RF transceiver/antenna",
+                }
+            )
+
+    # Sort lists deterministically for reproducible SHA256
+    components.sort(key=lambda c: c["id"])
+    ports.sort(key=lambda p: (p["direction"], p["id"]))
+    thermal_sources.sort(
+        key=lambda t: (
+            0 if t["priority"] == "primary" else 1,
+            -float(t.get("tdp_nominal_w", t.get("estimated_loss_w", 0.0))),
+            t["id"],
+        )
+    )
+    rf_keepouts.sort(key=lambda r: r["id"])
+
+    # Auto-detect companion STEP & GLB files next to design.json if not explicitly supplied
+    detected_step: str | None = None
+    if companion_step_path is not None:
+        sp = Path(companion_step_path).resolve()
+        if sp.exists():
+            detected_step = str(sp)
+    else:
+        mech_dir = design_file.parent / "mechanical"
+        if mech_dir.is_dir():
+            step_files = sorted(mech_dir.glob("*.step")) + sorted(mech_dir.glob("*.stp"))
+            if step_files:
+                detected_step = str(step_files[0].resolve())
+
+    detected_glb: str | None = None
+    if companion_glb_path is not None:
+        gp = Path(companion_glb_path).resolve()
+        if gp.exists():
+            detected_glb = str(gp)
+    else:
+        mech_dir = design_file.parent / "mechanical"
+        if mech_dir.is_dir():
+            glb_files = sorted(mech_dir.glob("*.glb"))
+            if glb_files:
+                detected_glb = str(glb_files[0].resolve())
+
+    ports_by_direction: dict[str, list[str]] = {}
+    for p in ports:
+        ports_by_direction.setdefault(p["direction"], []).append(p["id"])
+
+    declared_max_h = board.get("max_height")
+    declared_max_h_mm = (
+        _round4(float(declared_max_h) / 1000.0)
+        if isinstance(declared_max_h, (int, float)) and declared_max_h > 0
+        else None
+    )
+
+    contract: dict[str, Any] = {
+        "schema": CONTRACT_SCHEMA,
+        "coordinate_system": {
+            "units": "mm",
+            "origin": "pcb_bottom_south_west_corner",
+            "x_axis": "west_to_east",
+            "y_axis": "south_to_north",
+            "z_axis": "bottom_to_top (pcb_bottom=0.0, pcb_top=board.thickness_mm)",
+        },
+        "source": {
+            "board_name": design_file.parent.name,
+            "design_path": str(design_file),
+            "design_sha256": source_sha256,
+            "base_key": design.get("base_key"),
+            "design_key": design.get("key"),
+            "companion_step_path": detected_step,
+            "companion_glb_path": detected_glb,
+            "thermal_budget_path": detected_budget_path,
+            "thermal_budget_sha256": detected_budget_sha256,
+        },
+        "board": {
+            "width_mm": board_w,
+            "height_mm": board_h,
+            "thickness_mm": board_t,
+            "thickness_source": thickness_source,
+            "layer_count": len(board.get("copper") or []),
+            "outline_mm": [
+                [0.0, 0.0],
+                [board_w, 0.0],
+                [board_w, board_h],
+                [0.0, board_h],
+            ],
+            "component_count": len(components),
+        },
+        "mounting_holes": mounting_holes,
+        "height_limits": {
+            "max_top_height_mm": _round4(max_top_mm),
+            "max_top_z_mm": _round4(board_t + max_top_mm),
+            "tallest_top_part": max_top_part,
+            "interior_max_top_height_mm": _round4(interior_max_top_mm),
+            "interior_max_top_z_mm": _round4(board_t + interior_max_top_mm),
+            "tallest_interior_top_part": interior_max_top_part,
+            "max_bottom_height_mm": _round4(max_bottom_mm),
+            "min_bottom_z_mm": _round4(-max_bottom_mm),
+            "tallest_bottom_part": max_bottom_part,
+            "declared_max_height_mm": declared_max_h_mm,
+        },
+        "ports_by_direction": ports_by_direction,
+        "ports": ports,
+        "thermal_budget": (
+            {
+                "schema": budget_data.get("schema"),
+                "ambient_max_c": budget_data.get("ambient_max_c"),
+                "total_nominal_power_w": budget_data.get("total_nominal_power_w"),
+                "total_peak_power_w": budget_data.get("total_peak_power_w"),
+                "sku_cooling_profiles": budget_data.get("sku_cooling_profiles"),
+            }
+            if budget_data is not None
+            else None
+        ),
+        "thermal_sources": thermal_sources,
+        "rf_keepouts": rf_keepouts,
+        "components": components,
+    }
+    contract["contract_sha256"] = compute_contract_sha256(contract)
+
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(contract, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    return contract
+
+
+def load_contract(path: str | Path) -> dict[str, Any]:
+    contract = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not verify_contract_sha256(contract):
+        raise ValueError(f"Contract SHA256 integrity verification failed: {path}")
+    return contract
