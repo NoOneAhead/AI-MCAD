@@ -624,7 +624,7 @@ def verify_dfa_insertion(
                 break
 
             # Stage 2: 1-axis and 2-axis sequential horizontal slide-and-drop
-            slide_dists = (0.38, 0.68, 0.95, 1.35, 1.75, 2.25)
+            slide_dists = (0.18, 0.38, 0.68, 0.95, 1.35, 1.75, 2.25)
             valid_first_slides: list[tuple[str, float, float, int]] = []
 
             for sname, sx, sy in slide_axes_ordered:
@@ -710,7 +710,7 @@ def verify_dfa_insertion(
                 break
 
             # Stage 3: Tilted rigid-body slide-in (theta in [3, 6, 9, 12, 15] deg)
-            z_piv = 0.0 if z_sign > 0 else bt
+            z_piv = 0.0 if z_sign > 0 else (bt + 1.6)
             tilt_specs = sorted(
                 (
                     ("west", (0.0, bh * 0.5, z_piv), (0.0, 1.0, 0.0), -1.0, 1.0, 0.0, protrude_score["east"]),
@@ -723,30 +723,50 @@ def verify_dfa_insertion(
             for wall_name, piv_o, piv_ax, ang_sgn_pos, pdx, pdy, _score in tilt_specs:
                 ang_sgn = ang_sgn_pos if z_sign > 0 else -ang_sgn_pos
                 for theta in (3.0, 6.0, 9.0, 12.0, 15.0):
-                    for pull_d in (1.35, 2.20):
+                    # Try both 2-phase horizontal disengage (dz_factor=0.0, ideal for top covers with closed side ports)
+                    # and simultaneous diagonal chord pull (dz_factor=0.45, ideal for bottom trays with card slots).
+                    for pull_d, dz_factor in ((0.95, 0.0), (1.45, 0.0), (1.35, 0.45), (2.20, 0.45)):
+                        z_start = dz_factor * pull_d
                         tr_end = _compose_rigid_trsf(
-                            pdx * pull_d, pdy * pull_d, z_sign * (0.45 * pull_d), piv_o, piv_ax, ang_sgn * theta
+                            pdx * pull_d, pdy * pull_d, z_sign * z_start, piv_o, piv_ax, ang_sgn * theta
                         )
                         vol_end, _ = _pose_hit(tr_end)
                         if vol_end > 0.0:
                             continue
                         traj_ok = True
                         step_cnt = 1
-                        for frac in (0.20, 0.45, 0.72):
-                            cur_deg = ang_sgn * theta * frac
-                            cur_dx = pdx * pull_d * frac
-                            cur_dy = pdy * pull_d * frac
-                            cur_dz = z_sign * (0.45 * pull_d * frac)
-                            tr = _compose_rigid_trsf(cur_dx, cur_dy, cur_dz, piv_o, piv_ax, cur_deg)
-                            vol, _ = _pose_hit(tr)
-                            step_cnt += 1
-                            if vol > 0.0:
-                                traj_ok = False
-                                break
+                        if dz_factor == 0.0:
+                            # Coupled planar tilt + horizontal disengage (dz=0): pulls closed side port
+                            # cleanly out of its wall aperture while rotating the opposite edge clear.
+                            for frac in (0.20, 0.45, 0.72):
+                                tr = _compose_rigid_trsf(
+                                    pdx * pull_d * frac,
+                                    pdy * pull_d * frac,
+                                    0.0,
+                                    piv_o,
+                                    piv_ax,
+                                    ang_sgn * theta * frac,
+                                )
+                                vol, _ = _pose_hit(tr)
+                                step_cnt += 1
+                                if vol > 0.0:
+                                    traj_ok = False
+                                    break
+                        else:
+                            for frac in (0.20, 0.45, 0.72):
+                                cur_deg = ang_sgn * theta * frac
+                                cur_dx = pdx * pull_d * frac
+                                cur_dy = pdy * pull_d * frac
+                                cur_dz = z_sign * (dz_factor * pull_d * frac)
+                                tr = _compose_rigid_trsf(cur_dx, cur_dy, cur_dz, piv_o, piv_ax, cur_deg)
+                                vol, _ = _pose_hit(tr)
+                                step_cnt += 1
+                                if vol > 0.0:
+                                    traj_ok = False
+                                    break
                         if not traj_ok:
                             continue
-                        z_start = 0.45 * pull_d
-                        for zs in (z_start + 2.0, z_start + 5.5, z_start + 10.5, z_start + 17.0, z_clear + 4.0):
+                        for zs in (z_start + 1.2, z_start + 3.5, z_start + 8.0, z_start + 15.0, z_clear + 4.0):
                             tr = _compose_rigid_trsf(
                                 pdx * pull_d, pdy * pull_d, z_sign * zs, piv_o, piv_ax, ang_sgn * theta
                             )
@@ -1188,6 +1208,16 @@ def verify_assembly(
             else:
                 actuation_axis_matched = bool(ir_direction == actuation_direction)
 
+        # Permanent connector mating-axis consistency check:
+        # vertical connectors must NEVER be routed to side wall cutouts; right_angle connectors
+        # must NEVER be routed exclusively to top/bottom cutouts.
+        mating_orientation = p.get("mating_orientation") or (pir.get("mating_orientation") if pir else None)
+        mating_axis_matched: bool | None = None
+        if mating_orientation == "vertical":
+            mating_axis_matched = direction in ("top", "bottom")
+        elif mating_orientation == "right_angle":
+            mating_axis_matched = direction in _SIDE_DIRECTIONS
+
         if style == "internal_clearance":
             # Real OpenCASCADE B-Rep internal harness plug mating-clearance verification
             # (e.g. JST-SH 4-pin PWM fan & 3-pin UART headers inside enclosure cavity).
@@ -1227,6 +1257,10 @@ def verify_assembly(
                 row_int["actuation_axis_matched"] = actuation_axis_matched
                 row_int["plunger_face_gap_mm"] = None
                 row_int["passed"] = bool(row_int["passed"] and actuation_axis_matched)
+            if mating_orientation is not None:
+                row_int["mating_orientation"] = mating_orientation
+                row_int["mating_axis_matched"] = mating_axis_matched
+                row_int["passed"] = bool(row_int["passed"] and mating_axis_matched)
             port_rows.append(row_int)
             continue
 
@@ -1442,6 +1476,40 @@ def verify_assembly(
             row["actuation_axis_matched"] = actuation_axis_matched
             row["plunger_face_gap_mm"] = None
             port_ok = port_ok and bool(actuation_axis_matched)
+        if mating_orientation is not None:
+            row["mating_orientation"] = mating_orientation
+            row["mating_axis_matched"] = mating_axis_matched
+            port_ok = port_ok and bool(mating_axis_matched)
+
+        # Permanent dual-axis screw-terminal top screwdriver tool-access corridor gate
+        tool_dir = p.get("tool_access_direction") or (pir.get("tool_access_direction") if pir else None)
+        tool_bb = p.get("tool_access_bbox_mm") or (pir.get("tool_access_bbox_mm") if pir else None)
+        if tool_dir == "top" and isinstance(tool_bb, dict):
+            tw_x = float(tool_bb["xmax"]) - float(tool_bb["xmin"])
+            tw_y = float(tool_bb["ymax"]) - float(tool_bb["ymin"])
+            tcx = 0.5 * (float(tool_bb["xmin"]) + float(tool_bb["xmax"]))
+            tcy = 0.5 * (float(tool_bb["ymin"]) + float(tool_bb["ymax"]))
+            # 3.2 mm vertical screwdriver shaft swept across the screw row (inset 0.35 mm at row ends)
+            if direction in ("east", "west"):
+                hx_t = min(1.60, max(0.5, 0.5 * tw_x - 0.15))
+                hy_t = max(0.5, 0.5 * tw_y - 0.35)
+            else:
+                hx_t = max(0.5, 0.5 * tw_x - 0.35)
+                hy_t = min(1.60, max(0.5, 0.5 * tw_y - 0.15))
+            tool_corridor = make_box(
+                tcx - hx_t,
+                tcx + hx_t,
+                tcy - hy_t,
+                tcy + hy_t,
+                float(tool_bb["zmax"]) + 0.05,
+                max(float(tool_bb["zmax"]), enc_zmax) + 10.0,
+            )
+            tool_blocked = sum(brep_intersection_volume_mm3(tool_corridor, eshp) for eshp in structural_solids.values())
+            tool_ok = tool_blocked == 0.0
+            row["tool_access_direction"] = tool_dir
+            row["tool_access_corridor_blocked_mm3"] = round(tool_blocked, 5)
+            row["tool_access_passed"] = tool_ok
+            port_ok = port_ok and tool_ok
         if p.get("category") in ("shielded_io", "card_slot") and direction in ("east", "west", "south", "north"):
             recess_mm = _measure_port_recess_depth_mm(enc_intersectors, direction, bb, enc_bounds, profile=prof)
             if direction == "east":

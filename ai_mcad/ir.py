@@ -102,6 +102,12 @@ def _default_ports_ir(contract: dict[str, Any], process: str) -> list[dict[str, 
             "style": style,
             "clearance_mm": round(clearance, 3),
         }
+        if p.get("mating_orientation") is not None:
+            entry["mating_orientation"] = p["mating_orientation"]
+        if p.get("tool_access_direction") is not None and p.get("tool_access_bbox_mm") is not None:
+            entry["tool_access_direction"] = p["tool_access_direction"]
+            entry["tool_access_bbox_mm"] = dict(p["tool_access_bbox_mm"])
+            entry["tool_access_style"] = "screwdriver_window"
         if style == "internal_clearance":
             entry["mating_clearance_z_mm"] = 4.5
         if process == "cnc_3axis":

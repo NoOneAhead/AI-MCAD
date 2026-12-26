@@ -396,3 +396,62 @@ def test_dfa_insertion_rejects_opposing_closed_walls_trapped_pcb_negative():
     assert dfa_direct["passed"] is False
     assert dfa_direct["shells"][0]["insertable"] is False
 
+
+def test_screw_terminal_tool_access_and_mating_axis_gates(tmp_path):
+    from pathlib import Path
+    from ai_mcad.contract import extract_mechanical_contract
+
+    stm32_design = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L\design.json")
+    if not stm32_design.exists():
+        return
+    contract = extract_mechanical_contract(stm32_design)
+    ir = propose_enclosure_ir(contract, "fdm_3d_print")
+    res = build_print3d_enclosure(contract, ir)
+
+    # 1. Positive: J_BUS top screwdriver corridor passes with 0.0 mm³ blockage & mating_axis_matched=True
+    ver_ok = verify_assembly(contract, res["solids"], ir=ir, companion_step_path="")
+    assert ver_ok["passed"] is True
+    bus_ok = next(r for r in ver_ok["port_clearances"]["ports"] if r["port_id"] == "J_BUS")
+    assert bus_ok["tool_access_direction"] == "top"
+    assert bus_ok["tool_access_corridor_blocked_mm3"] == 0.0
+    assert bus_ok["tool_access_passed"] is True
+    assert bus_ok["mating_axis_matched"] is True
+
+    # 2. Negative: Seal the top roof above J_BUS screws (0 PCB collision, 0 West corridor blockage)
+    # -> permanent tool_access_corridor gate MUST reject!
+    j_bus = next(p for p in contract["ports"] if p["id"] == "J_BUS")
+    tbb = j_bus["tool_access_bbox_mm"]
+    top_bb = res["metrics"]["top_bbox_mm"]
+    lid_plug = make_box(
+        tbb["xmin"] - 0.5,
+        tbb["xmax"] + 0.5,
+        tbb["ymin"] - 0.5,
+        tbb["ymax"] + 0.5,
+        top_bb["zmax"] - 2.4,
+        top_bb["zmax"],
+    )
+    bad_solids = {
+        **res["solids"],
+        "top_shell": res["solids"]["top_shell"].fuse(lid_plug),
+    }
+    ver_blocked = verify_assembly(contract, bad_solids, ir=ir, companion_step_path="")
+    assert ver_blocked["interference_volume_mm3"] == 0.0
+    bus_bad = next(r for r in ver_blocked["port_clearances"]["ports"] if r["port_id"] == "J_BUS")
+    assert bus_bad["corridor_blocked_mm3"] == 0.0
+    assert bus_bad["tool_access_corridor_blocked_mm3"] > 10.0
+    assert bus_bad["tool_access_passed"] is False
+    assert bus_bad["passed"] is False
+    assert ver_blocked["port_clearances"]["passed"] is False
+    assert ver_blocked["passed"] is False
+
+    # 3. Negative: Force vertical top connector J_SWD onto side wall in IR -> mating_axis_matched gate rejects!
+    bad_ir = copy.deepcopy(ir)
+    swd_pir = next(p for p in bad_ir["ports"] if p["port_id"] == "J_SWD")
+    swd_pir["direction"] = "south"
+    ver_axis = verify_assembly(contract, res["solids"], ir=bad_ir, companion_step_path="")
+    swd_row = next(r for r in ver_axis["port_clearances"]["ports"] if r["port_id"] == "J_SWD")
+    assert swd_row["mating_orientation"] == "vertical"
+    assert swd_row["mating_axis_matched"] is False
+    assert swd_row["passed"] is False
+    assert ver_axis["passed"] is False
+

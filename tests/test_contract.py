@@ -343,3 +343,89 @@ def test_opening_profile_extraction_generic(rpi5_contract):
     assert rj_prof is not None
     assert rj_prof["shape"] == "rect"
     assert rj_prof["z_min_mm"] == 1.65
+
+
+def test_vertical_vs_right_angle_connectors_and_screw_terminal_tool_access(tmp_path):
+    design = {
+        "base_key": "mating_orient_test",
+        "key": "mating_orient_key",
+        "laminate": {"nominal_board_um": 1600, "copper_um": [35, 35], "dielectric_um": [1530]},
+        "board": {
+            "size": [80000, 56000],
+            "copper": [35, 35],
+            "dielectric": [1530],
+            "npth": [[[4500, 4500], 3200], [[75500, 4500], 3200], [[4500, 51500], 3200], [[75500, 51500], 3200]],
+            "parts": [
+                {
+                    # Vertical JST-XH placed right at the East edge (xmax=79.5 <= 0.5 mm from edge!)
+                    # MUST stay mating_orientation="vertical", direction="top" (never misclassified as "east")!
+                    "id": "J_VERT_XH",
+                    "mpn": "B4B-XH-A",
+                    "at": [76600, 14000],
+                    "rot": 90,
+                    "bottom": False,
+                    "package": {
+                        "body": [12400, 5800],
+                        "height": 7000,
+                        "kind": "JST_XH_4P",
+                        "source": {"connector": True},
+                    },
+                },
+                {
+                    # Right-angle JST-XH at East edge -> MUST resolve to "right_angle", "east", with rect opening_profile
+                    "id": "J_RA_XH",
+                    "mpn": "S4B-XH-A",
+                    "at": [76350, 32000],
+                    "rot": 90,
+                    "bottom": False,
+                    "package": {
+                        "body": [12400, 11500],
+                        "height": 6100,
+                        "kind": "JST_XH_4P_RA",
+                        "source": {"connector": True},
+                    },
+                },
+                {
+                    # Phoenix 4P screw terminal at West edge -> West wire entry + Top screwdriver tool access
+                    "id": "J_TERM",
+                    "mpn": "1984633",
+                    "at": [2200, 40350],
+                    "rot": 270,
+                    "bottom": False,
+                    "package": {
+                        "body": [14600, 8200],
+                        "height": 8500,
+                        "kind": "PHOENIX_PT_4P",
+                        "source": {},
+                    },
+                },
+            ],
+        },
+    }
+    dp = tmp_path / "design.json"
+    dp.write_text(json.dumps(design), encoding="utf-8")
+    contract = extract_mechanical_contract(dp)
+    by_id = {p["id"]: p for p in contract["ports"]}
+
+    assert by_id["J_VERT_XH"]["mating_orientation"] == "vertical"
+    assert by_id["J_VERT_XH"]["direction"] == "top"
+
+    assert by_id["J_RA_XH"]["mating_orientation"] == "right_angle"
+    assert by_id["J_RA_XH"]["direction"] == "east"
+    assert by_id["J_RA_XH"]["opening_profile"]["shape"] == "rect"
+    assert by_id["J_RA_XH"]["opening_profile"]["width_mm"] == 12.4
+
+    assert by_id["J_TERM"]["mating_orientation"] == "right_angle"
+    assert by_id["J_TERM"]["direction"] == "west"
+    assert by_id["J_TERM"]["tool_access_direction"] == "top"
+    tbb = by_id["J_TERM"]["tool_access_bbox_mm"]
+    assert 0.0 <= tbb["xmin"] < 2.2 < tbb["xmax"] <= 5.0
+    assert tbb["ymin"] == 33.85 and tbb["ymax"] == 46.85
+    assert tbb["zmax"] == 10.1
+
+    ir = propose_enclosure_ir(contract, "fdm_3d_print")
+    ir_by_id = {p["port_id"]: p for p in ir["ports"]}
+    assert ir_by_id["J_TERM"]["tool_access_direction"] == "top"
+    assert ir_by_id["J_TERM"]["tool_access_style"] == "screwdriver_window"
+    assert ir_by_id["J_VERT_XH"]["mating_orientation"] == "vertical"
+    assert ir_by_id["J_RA_XH"]["mating_orientation"] == "right_angle"

@@ -267,14 +267,152 @@ def transform_actuation_axis(axis: str, rot_deg: float = 0.0, bottom: bool = Fal
     return "north" if wy >= 0.0 else "south"
 
 
-def _has_right_angle_button_marker(kind: str, mpn: str) -> bool:
+def _has_right_angle_marker(kind: str, mpn: str) -> bool:
     tokens = set(re.split(r"[^A-Z0-9]+", f"{kind} {mpn}".upper()))
     return (
         "RA" in tokens
         or "SIDE" in tokens
         or "RIGHTANGLE" in tokens
         or ("RIGHT" in tokens and "ANGLE" in tokens)
+        or bool(re.match(r"^S\d+B-(XH|PH|SH|GH|EH|VH|ZH)\b", mpn.strip().upper()))
     )
+
+
+def _has_right_angle_button_marker(kind: str, mpn: str) -> bool:
+    return _has_right_angle_marker(kind, mpn)
+
+
+def _is_screw_terminal_block(pid: str, mpn: str, kind: str) -> bool:
+    combined = f"{pid} {mpn} {kind}".upper()
+    if re.search(r"PHOENIX[_-]?PT|SCREW[_-]?TERM|TERMINAL[_-]?BLOCK|TERM[_-]?BLK", combined):
+        return True
+    if re.match(r"^(19846|18436)\d{2}\b", mpn.strip()):
+        return True
+    return False
+
+
+def resolve_connector_mating_orientation(
+    part: dict[str, Any],
+    nearest_dist: float,
+) -> str:
+    """Resolve connector mating axis orientation: ``'right_angle'`` (side entry) or ``'vertical'`` (top/bottom).
+
+    Board- and refdes-agnostic:
+    - Right-angle markers (``RA``, ``RIGHT_ANGLE``, ``SIDE``, JST ``S*B-XH``), screw terminal blocks
+      (``PHOENIX_PT``, ``19846xx``), shielded side I/O (USB/HDMI/RJ45/Ethernet), card slots, and
+      PCIe FPC connectors resolve to ``'right_angle'``.
+    - Vertical shrouded headers (JST ``B*B-XH`` / ``JST_XH`` without ``RA``/``SIDE``), pin headers
+      (``TSW``, ``RPI_GPIO``, ``SWD``, ``JTAG``), and vertical MIPI FPCs always resolve to
+      ``'vertical'`` regardless of proximity to a board edge.
+    """
+    pid = str(part.get("id", ""))
+    mpn = str(part.get("mpn", ""))
+    pkg = part.get("package") or {}
+    kind = str(pkg.get("kind", ""))
+    src = pkg.get("source") or {}
+    combined = f"{pid} {mpn} {kind}"
+    mpn_u = mpn.strip().upper()
+
+    if _has_right_angle_marker(kind, mpn):
+        return "right_angle"
+
+    if _is_screw_terminal_block(pid, mpn, kind):
+        return "right_angle"
+
+    # Explicit vertical JST shrouded headers (B*B-XH/PH/SH/...) or JST_* without RA/SIDE marker
+    if re.match(r"^B\d+B-(XH|PH|SH|GH|EH|VH|ZH)\b", mpn_u):
+        return "vertical"
+    if re.search(r"JST[_-]?(XH|PH|SH|GH|EH|VH|ZH)", combined, re.IGNORECASE):
+        return "vertical"
+
+    if src.get("connector_style") == "shielded_io" or _tokens_match(
+        combined,
+        (
+            "RJ45",
+            "ETH",
+            "USB",
+            "HDMI",
+            "MICROSD",
+            "SD_CARD",
+            "SDCARD",
+            "PCIE",
+            "JACK",
+            "BARREL",
+            "DC_IN",
+            "SMA",
+            "COAX",
+            "DB9",
+            "SFP",
+            "DISPLAYPORT",
+            "VGA",
+        ),
+    ):
+        return "right_angle"
+
+    if _tokens_match(combined, _TOP_ENTRY_TOKENS) or re.search(r"RPI[_-]?GPIO", combined, re.IGNORECASE):
+        return "vertical"
+
+    if bool(src.get("connector", False)) and nearest_dist <= 4.0:
+        return "right_angle"
+
+    return "vertical"
+
+
+def extract_tool_access(
+    part: dict[str, Any],
+    direction: str,
+    bbox: dict[str, float],
+    board_w: float,
+    board_h: float,
+) -> tuple[str | None, dict[str, float] | None]:
+    """Extract secondary top screwdriver tool-access envelope for side-entry screw terminal blocks."""
+    if direction not in ("east", "west", "north", "south") or bool(part.get("bottom", False)):
+        return None, None
+    pid = str(part.get("id", ""))
+    mpn = str(part.get("mpn", ""))
+    pkg = part.get("package") or {}
+    kind = str(pkg.get("kind", ""))
+    if not _is_screw_terminal_block(pid, mpn, kind):
+        return None, None
+
+    z_top = _round4(float(bbox["zmax"]))
+    half_depth = 2.10  # 4.20 mm window depth accommodates Ø3.5 mm screwdriver shaft cleanly
+    end_inset = 0.80
+
+    if direction in ("west", "east"):
+        y0 = float(bbox["ymin"]) + end_inset
+        y1 = float(bbox["ymax"]) - end_inset
+        if y1 - y0 < 3.0:
+            y0, y1 = float(bbox["ymin"]), float(bbox["ymax"])
+        cx = float(bbox["cx"])
+        x0 = max(0.10, cx - half_depth)
+        x1 = min(board_w - 0.10, x0 + 2.0 * half_depth)
+        x0 = max(0.10, x1 - 2.0 * half_depth)
+        return "top", {
+            "xmin": _round4(x0),
+            "xmax": _round4(x1),
+            "ymin": _round4(y0),
+            "ymax": _round4(y1),
+            "zmin": z_top,
+            "zmax": z_top,
+        }
+
+    x0 = float(bbox["xmin"]) + end_inset
+    x1 = float(bbox["xmax"]) - end_inset
+    if x1 - x0 < 3.0:
+        x0, x1 = float(bbox["xmin"]), float(bbox["xmax"])
+    cy = float(bbox["cy"])
+    y0 = max(0.10, cy - half_depth)
+    y1 = min(board_h - 0.10, y0 + 2.0 * half_depth)
+    y0 = max(0.10, y1 - 2.0 * half_depth)
+    return "top", {
+        "xmin": _round4(x0),
+        "xmax": _round4(x1),
+        "ymin": _round4(y0),
+        "ymax": _round4(y1),
+        "zmin": z_top,
+        "zmax": z_top,
+    }
 
 
 def resolve_button_actuation(
@@ -312,13 +450,14 @@ def _classify_part(
     bbox: dict[str, float],
     board_w: float,
     board_h: float,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    """Return (port_category, access_direction, special_role, actuation_axis_local).
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
+    """Return (port_category, access_direction, special_role, actuation_axis_local, mating_orientation).
 
     port_category: 'shielded_io' | 'ribbon_fpc' | 'card_slot' | 'header' | 'button' | 'led' | None
     access_direction: 'east' | 'west' | 'north' | 'south' | 'top' | 'bottom' | None
     special_role: 'thermal_primary' | 'thermal_secondary' | 'rf_keepout' | None
     actuation_axis_local: declared local actuation_axis for buttons, else None
+    mating_orientation: 'right_angle' | 'vertical' for connectors, else None
     """
     pid = str(part.get("id", ""))
     mpn = str(part.get("mpn", ""))
@@ -372,32 +511,44 @@ def _classify_part(
 
     if is_btn:
         act_axis_local, act_direction = resolve_button_actuation(part, nearest_edge, nearest_dist)
-        return "button", act_direction, special_role, act_axis_local
+        return "button", act_direction, special_role, act_axis_local, None
 
     if is_led:
         direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
-        return "led", direction, special_role, None
+        return "led", direction, special_role, None, None
 
     if is_connector_flag or is_ref_conn or (not is_ic and not is_passive and _tokens_match(combined, _EDGE_CONNECTOR_TOKENS)):
+        mating_orient = resolve_connector_mating_orientation(part, nearest_dist)
+
         if _tokens_match(combined, ("MICROSD", "SD_CARD", "SDCARD")):
             direction = nearest_edge if nearest_dist <= 5.0 else ("bottom" if is_bottom else "top")
-            return "card_slot", direction, special_role, None
+            return "card_slot", direction, special_role, None, "right_angle"
 
         if _tokens_match(combined, ("PCIE",)):
             direction = nearest_edge if nearest_dist <= 5.0 else "top"
-            return "ribbon_fpc", direction, special_role, None
+            return "ribbon_fpc", direction, special_role, None, "right_angle"
 
-        if _tokens_match(combined, _TOP_ENTRY_TOKENS) and not is_connector_flag:
+        # Strictly honor vertical mating orientation regardless of edge proximity!
+        if mating_orient == "vertical":
             cat = "ribbon_fpc" if _tokens_match(combined, ("FPC", "ZIF", "CSI", "DSI")) else "header"
-            return cat, ("bottom" if is_bottom else "top"), special_role, None
+            return cat, ("bottom" if is_bottom else "top"), special_role, None, "vertical"
 
-        if is_connector_flag or nearest_dist <= 4.0:
-            cat = "shielded_io" if (is_connector_flag or _tokens_match(combined, ("USB", "HDMI", "RJ45", "ETH"))) else "header"
-            return cat, nearest_edge, special_role, None
+        # Right-angle / side-entry connector
+        if _is_screw_terminal_block(pid, mpn, kind):
+            direction = nearest_edge if nearest_dist <= 6.0 else ("bottom" if is_bottom else "top")
+            return "header", direction, special_role, None, "right_angle"
 
-        return "header", ("bottom" if is_bottom else "top"), special_role, None
+        if nearest_dist <= 5.0 or is_connector_flag:
+            cat = (
+                "shielded_io"
+                if (is_connector_flag or _tokens_match(combined, ("USB", "HDMI", "RJ45", "ETH")) or _has_right_angle_marker(kind, mpn))
+                else "header"
+            )
+            return cat, nearest_edge, special_role, None, "right_angle"
 
-    return None, None, special_role, None
+        return "header", ("bottom" if is_bottom else "top"), special_role, None, "vertical"
+
+    return None, None, special_role, None, None
 
 
 def extract_port_opening_profile(
@@ -598,7 +749,9 @@ def extract_mechanical_contract(
         pkg = pt.get("package") or {}
         kind = str(pkg.get("kind", ""))
 
-        port_cat, access_dir, special_role, act_axis_local = _classify_part(pt, bbox, board_w, board_h)
+        port_cat, access_dir, special_role, act_axis_local, mating_orient = _classify_part(
+            pt, bbox, board_w, board_h
+        )
 
         comp_entry = {
             "id": pid,
@@ -653,6 +806,12 @@ def extract_mechanical_contract(
             if port_cat == "button":
                 port_entry["actuation_axis_local"] = act_axis_local
                 port_entry["actuation_direction"] = access_dir
+            if mating_orient is not None:
+                port_entry["mating_orientation"] = mating_orient
+            tool_dir, tool_bb = extract_tool_access(pt, access_dir, bbox, board_w, board_h)
+            if tool_dir is not None and tool_bb is not None:
+                port_entry["tool_access_direction"] = tool_dir
+                port_entry["tool_access_bbox_mm"] = tool_bb
             opening_profile = extract_port_opening_profile(pt, port_cat, access_dir, comp_entry["bbox_mm"], board_t)
             if opening_profile is not None:
                 port_entry["opening_profile"] = opening_profile

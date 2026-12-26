@@ -102,6 +102,7 @@ def _build_four_flange_tray(
     web_cutouts: list[dict[str, Any]],
     flange_cutouts: dict[str, list[dict[str, Any]]],
     inset_tabs: dict[str, list[dict[str, Any]]] | None = None,
+    flange_interrupts: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[cq.Solid, dict[str, Any]]:
     """Build BOTH an exact 3D B-Rep folded 4-flange tray AND its synchronized 1:1 K-Factor flat pattern!
 
@@ -130,14 +131,16 @@ def _build_four_flange_tray(
         "north": ("X", +1, y1_out, ty1, fx_lo, fx_hi),
     }
     tabs_map = inset_tabs or {}
+    interrupts_map = flange_interrupts or {}
     segments_by_side: dict[str, list[dict[str, Any]]] = {}
     web_notches_2d: list[Polygon] = []
     web_notches_3d: list[tuple[float, float, float, float]] = []
 
     for side, (axis, sign, main_out, main_t, span_lo, span_hi) in side_specs.items():
         stabs = sorted(tabs_map.get(side) or [], key=lambda d: float(d["s0"]))
+        sints = sorted(interrupts_map.get(side) or [], key=lambda d: float(d["gap_s0"]))
         segs: list[dict[str, Any]] = []
-        if not stabs:
+        if not stabs and not sints:
             segs.append(
                 {
                     "id": f"BEND_{side.upper()}",
@@ -150,6 +153,57 @@ def _build_four_flange_tray(
                     "is_tab": False,
                 }
             )
+        elif sints and not stabs:
+            # Open-end L-bay flange interrupt (e.g. dual-axis screw terminal top screwdriver access):
+            # omits the bent flange across [gap_s0, gap_s1] and laser-notches the web cleanly inward.
+            cur = span_lo
+            main_idx = 0
+            for intr in sints:
+                g0 = max(span_lo, float(intr["gap_s0"]))
+                g1 = min(span_hi, float(intr["gap_s1"]))
+                if g0 - cur >= 5.0:
+                    segs.append(
+                        {
+                            "id": f"BEND_{side.upper()}_{main_idx}",
+                            "axis": axis,
+                            "sign": sign,
+                            "out_coord": main_out,
+                            "tangent_coord": main_t,
+                            "s0": cur,
+                            "s1": g0,
+                            "is_tab": False,
+                        }
+                    )
+                    main_idx += 1
+                ns0 = max(g0, float(intr["notch_s0"]))
+                ns1 = min(g1, float(intr["notch_s1"]))
+                in_coord = float(intr["notch_in_coord"])
+                if side == "west" and in_coord > main_t:
+                    web_notches_2d.append(sbox(main_t - 0.1, ns0, in_coord, ns1))
+                    web_notches_3d.append((main_t - 0.5, in_coord, ns0, ns1))
+                elif side == "east" and in_coord < main_t:
+                    web_notches_2d.append(sbox(in_coord, ns0, main_t + 0.1, ns1))
+                    web_notches_3d.append((in_coord, main_t + 0.5, ns0, ns1))
+                elif side == "south" and in_coord > main_t:
+                    web_notches_2d.append(sbox(ns0, main_t - 0.1, ns1, in_coord))
+                    web_notches_3d.append((ns0, ns1, main_t - 0.5, in_coord))
+                elif side == "north" and in_coord < main_t:
+                    web_notches_2d.append(sbox(ns0, in_coord, ns1, main_t + 0.1))
+                    web_notches_3d.append((ns0, ns1, in_coord, main_t + 0.5))
+                cur = g1
+            if span_hi - cur >= 5.0:
+                segs.append(
+                    {
+                        "id": f"BEND_{side.upper()}_{main_idx}",
+                        "axis": axis,
+                        "sign": sign,
+                        "out_coord": main_out,
+                        "tangent_coord": main_t,
+                        "s0": cur,
+                        "s1": span_hi,
+                        "is_tab": False,
+                    }
+                )
         else:
             cur = span_lo
             main_idx = 0
@@ -683,6 +737,32 @@ def build_sheet_metal_enclosure(
         rf_records.append({"target_id": rfw["target_id"], "window_xy_mm": [round(x0, 3), round(x1, 3), round(y0, 3), round(y1, 3)]})
 
     raw_side_cov: dict[str, list[tuple[str, float, float, float, float]]] = {"east": [], "west": [], "south": [], "north": []}
+    pending_tool_access: list[dict[str, Any]] = []
+
+    # Detect opposing protruding top-side connectors (e.g. West USB-C + East JST-XH RA) so one side's
+    # rectangular port opens at the lower cover flange edge for 0.000 mm³ DFA slide-and-drop insertion!
+    protruding_top_dirs: set[str] = set()
+    for pir_p in ir.get("ports", []):
+        pid_p = pir_p["port_id"]
+        if pid_p not in port_map or pir_p.get("style") == "internal_clearance":
+            continue
+        p_p = port_map[pid_p]
+        if p_p["side"] != "top":
+            continue
+        d_p = pir_p["direction"]
+        bb_p = p_p["bbox_mm"]
+        if (
+            (d_p == "west" and float(bb_p["xmin"]) < -0.5)
+            or (d_p == "east" and float(bb_p["xmax"]) > bw + 0.5)
+            or (d_p == "south" and float(bb_p["ymin"]) < -0.5)
+            or (d_p == "north" and float(bb_p["ymax"]) > bh + 0.5)
+        ):
+            protruding_top_dirs.add(d_p)
+    opp_pair_dirs = {
+        d for d, o in (("east", "west"), ("west", "east"), ("north", "south"), ("south", "north"))
+        if d in protruding_top_dirs and o in protruding_top_dirs
+    }
+
     for pir in ir.get("ports", []):
         pid = pir["port_id"]
         if pid not in port_map:
@@ -694,6 +774,21 @@ def build_sheet_metal_enclosure(
         style = pir.get("style", "cutout")
         if style == "internal_clearance":
             continue
+
+        if pir.get("tool_access_direction") == "top" and isinstance(pir.get("tool_access_bbox_mm"), dict):
+            pending_tool_access.append(
+                {
+                    "port_id": pid,
+                    "side": direction,
+                    "port_bb": bb,
+                    "tool_bb": pir["tool_access_bbox_mm"],
+                    "clearance_mm": clr,
+                }
+            )
+            # If this side port will receive an open L-bay flange interrupt, skip cutting a separate closed flange hole
+            if direction in ("east", "west", "south", "north"):
+                port_records.append({"port_id": pid, "direction": direction, "tool_access": "top_open_bay"})
+                continue
 
         if direction == "top":
             cov_top_rects.append((pid, bb["xmin"] - clr, bb["xmax"] + clr, bb["ymin"] - clr, bb["ymax"] + clr))
@@ -713,6 +808,25 @@ def build_sheet_metal_enclosure(
         elif direction in ("east", "west", "south", "north") and p["side"] == "top":
             prof = p.get("opening_profile")
             if prof is not None:
+                pshape = str(prof.get("shape", "rect"))
+                # When opposing walls both have protruding connectors, keep stadium/trapezoid closed
+                # and open the opposing rectangular port at the bottom cover edge for clean DFA insertion.
+                if pshape == "rect" and direction in opp_pair_dirs:
+                    s0 = float(prof["s_min_mm"]) - clr
+                    s1 = float(prof["s_max_mm"]) + clr
+                    z0 = cov_flange_bot - 0.5
+                    z1 = min(cov_z_outer - ossb - 3.2, float(prof["z_max_mm"]) + clr)
+                    raw_side_cov[direction].append((pid, s0, s1, z0, z1))
+                    port_records.append(
+                        {
+                            "port_id": pid,
+                            "direction": direction,
+                            "shape": pshape,
+                            "opening_s": [round(s0, 3), round(s1, 3)],
+                            "opening_z": [round(cov_flange_bot, 3), round(z1, 3)],
+                        }
+                    )
+                    continue
                 poly_sz = make_port_profile_polygon_2d(
                     prof,
                     clearance_mm=clr,
@@ -734,14 +848,14 @@ def build_sheet_metal_enclosure(
                         "z0": z0,
                         "z1": z1,
                         "poly_sz": poly_sz,
-                        "shape": prof.get("shape", "rect"),
+                        "shape": pshape,
                     }
                 )
                 port_records.append(
                     {
                         "port_id": pid,
                         "direction": direction,
-                        "shape": prof.get("shape", "rect"),
+                        "shape": pshape,
                         "opening_s": [round(s0, 3), round(s1, 3)],
                         "opening_z": [round(z0, 3), round(z1, 3)],
                     }
@@ -889,6 +1003,62 @@ def build_sheet_metal_enclosure(
     out_x0, out_x1 = round(out_x0, 3), round(out_x1, 3)
     out_y0, out_y1 = round(out_y0, 3), round(out_y1, 3)
 
+    # Plan open-end L-bay flange interrupts for dual-axis screw terminal top screwdriver windows
+    # near a bent flange (keeps SM-03 >= 3.0 mm and avoids pushing out_x0 outward away from adjacent ports!).
+    cov_flange_interrupts: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
+    for ta in pending_tool_access:
+        side = ta["side"]
+        tbb = ta["tool_bb"]
+        pbb = ta["port_bb"]
+        if side in ("west", "east"):
+            ns0 = float(tbb["ymin"]) - 0.15
+            ns1 = float(tbb["ymax"]) + 0.15
+            gap_s0 = min(float(pbb["ymin"]) - 0.6, ns0 - (min_h2b + 0.15))
+            gap_s1 = max(float(pbb["ymax"]) + 0.6, ns1 + (min_h2b + 0.15))
+            in_coord = float(tbb["xmax"]) + 0.15 if side == "west" else float(tbb["xmin"]) - 0.15
+            cov_flange_interrupts[side].append(
+                {
+                    "port_id": ta["port_id"],
+                    "gap_s0": round(gap_s0, 3),
+                    "gap_s1": round(gap_s1, 3),
+                    "notch_s0": round(ns0, 3),
+                    "notch_s1": round(ns1, 3),
+                    "notch_in_coord": round(in_coord, 3),
+                }
+            )
+            top_exclusions.append(
+                (
+                    (out_x0 - 2.0) if side == "west" else (in_coord - 2.5),
+                    (in_coord + 2.5) if side == "west" else (out_x1 + 2.0),
+                    gap_s0 - 2.0,
+                    gap_s1 + 2.0,
+                )
+            )
+        elif side in ("south", "north"):
+            ns0 = float(tbb["xmin"]) - 0.15
+            ns1 = float(tbb["xmax"]) + 0.15
+            gap_s0 = min(float(pbb["xmin"]) - 0.6, ns0 - (min_h2b + 0.15))
+            gap_s1 = max(float(pbb["xmax"]) + 0.6, ns1 + (min_h2b + 0.15))
+            in_coord = float(tbb["ymax"]) + 0.15 if side == "south" else float(tbb["ymin"]) - 0.15
+            cov_flange_interrupts[side].append(
+                {
+                    "port_id": ta["port_id"],
+                    "gap_s0": round(gap_s0, 3),
+                    "gap_s1": round(gap_s1, 3),
+                    "notch_s0": round(ns0, 3),
+                    "notch_s1": round(ns1, 3),
+                    "notch_in_coord": round(in_coord, 3),
+                }
+            )
+            top_exclusions.append(
+                (
+                    gap_s0 - 2.0,
+                    gap_s1 + 2.0,
+                    (out_y0 - 2.0) if side == "south" else (in_coord - 2.5),
+                    (in_coord + 2.5) if side == "south" else (out_y1 + 2.0),
+                )
+            )
+
     # Plan dynamic inset bezel tabs for any external port groups recessed > 1.0 mm inside the main wall.
     base_cutout_polys = [Point(wc["cx"], wc["cy"]).buffer(wc["radius"], quad_segs=24) for wc in base_web_cutouts]
     cov_cutout_polys = [sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"]) for wc in cov_web_cutouts]
@@ -1031,6 +1201,7 @@ def build_sheet_metal_enclosure(
         web_cutouts=cov_web_cutouts,
         flange_cutouts=cov_flange_cutouts,
         inset_tabs=cov_inset_tabs,
+        flange_interrupts=cov_flange_interrupts,
     )
 
     # --- REAL SHEET METAL DFM AUDIT ---

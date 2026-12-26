@@ -337,6 +337,14 @@ def build_cnc_enclosure(
     # free of the closed apertures before dropping along -Z (0.000 mm³ real DFA insertion!).
     port_map_pre = {p["id"]: p for p in contract.get("ports", [])}
     opp_map = {"south": "north", "north": "south", "west": "east", "east": "west"}
+    walls_with_side_ports = {
+        pir["direction"]
+        for pir in ir.get("ports", [])
+        if pir["port_id"] in port_map_pre
+        and pir.get("style") != "internal_clearance"
+        and pir["direction"] in opp_map
+        and port_map_pre[pir["port_id"]].get("side") == "top"
+    }
     dfa_slide_need: dict[str, float] = {"east": 0.0, "west": 0.0, "south": 0.0, "north": 0.0}
     if has_side_milling:
         for pir in ir.get("ports", []):
@@ -348,7 +356,8 @@ def build_cnc_enclosure(
             if pdir not in side_milled_walls or p.get("side") != "top":
                 continue
             opp = opp_map[pdir]
-            if opp in side_milled_walls:
+            # Never widen an opposite wall that itself hosts side ports (preserves flush recess; DFA uses tilt-in!)
+            if opp in side_milled_walls or opp in walls_with_side_ports:
                 continue
             bb = p["bbox_mm"]
             if pdir == "south":
@@ -425,8 +434,18 @@ def build_cnc_enclosure(
             elif float(w["xmin"]) > bw * 0.55:
                 fin_x1 = min(fin_x1, float(w["xmin"]) - 2.0)
 
-        # Avoid top-entry ports whose X span overlaps the heatsink fin deck (GPIO, CSI/DSI, etc.)
+        # Avoid top-entry ports AND top screwdriver tool-access windows overlapping the heatsink fin deck
         for pir in ir.get("ports", []):
+            if pir.get("tool_access_direction") == "top" and isinstance(pir.get("tool_access_bbox_mm"), dict):
+                tbb = pir["tool_access_bbox_mm"]
+                if float(tbb["xmax"]) < bw * 0.35:
+                    fin_x0 = max(fin_x0, float(tbb["xmax"]) + 2.0)
+                elif float(tbb["xmin"]) > bw * 0.65:
+                    fin_x1 = min(fin_x1, float(tbb["xmin"]) - 2.0)
+                elif float(tbb["ymax"]) < bh * 0.35:
+                    fin_y0 = max(fin_y0, float(tbb["ymax"]) + 2.0)
+                elif float(tbb["ymin"]) > bh * 0.65:
+                    fin_y1 = min(fin_y1, float(tbb["ymin"]) - 2.0)
             if pir["direction"] != "top" or pir.get("style") == "internal_clearance":
                 continue
             p = next((x for x in contract.get("ports", []) if x["id"] == pir["port_id"]), None)
@@ -628,6 +647,20 @@ def build_cnc_enclosure(
     open_bottom_shielded_by_dir: dict[str, list[tuple[float, float]]] = {"east": [], "south": [], "west": [], "north": []}
     led_viewport_ports_handled = False
 
+    # Pre-scan profiled (stadium/trapezoid) spans on side_milled_walls so co-walled non-profiled ports
+    # only join side-milling when within < 2.0 mm (sliver avoidance); well-separated ports use clean -Z open-bottom.
+    profiled_sm_spans: dict[str, list[tuple[float, float]]] = {"east": [], "west": [], "south": [], "north": []}
+    for pir in ir.get("ports", []):
+        pid_p = pir["port_id"]
+        if pid_p not in port_map or pir.get("style") == "internal_clearance":
+            continue
+        p_p = port_map[pid_p]
+        prof_p = p_p.get("opening_profile")
+        pdir_p = pir["direction"]
+        if pdir_p in side_milled_walls and p_p["side"] == "top" and prof_p and prof_p.get("shape") in ("stadium", "trapezoid"):
+            clr_p = float(pir.get("clearance_mm", 0.4))
+            profiled_sm_spans[pdir_p].append((float(prof_p["s_min_mm"]) - clr_p, float(prof_p["s_max_mm"]) + clr_p))
+
     for pir in ir.get("ports", []):
         pid = pir["port_id"]
         if pid not in port_map:
@@ -641,6 +674,33 @@ def build_cnc_enclosure(
 
         if style == "internal_clearance":
             continue
+
+        # Queue top-surface screwdriver tool-access window for dual-axis screw terminal blocks
+        if pir.get("tool_access_direction") == "top" and isinstance(pir.get("tool_access_bbox_mm"), dict):
+            tbb = pir["tool_access_bbox_mm"]
+            if direction in ("west", "east"):
+                tx0 = max(in_x0 + 0.35, float(tbb["xmin"]) - 0.15)
+                tx1 = min(in_x1 - 0.35, float(tbb["xmax"]) + 0.15)
+                ty0 = max(in_y0 + 0.40, float(tbb["ymin"]) - 0.35)
+                ty1 = min(in_y1 - 0.40, float(tbb["ymax"]) + 0.35)
+            else:
+                tx0 = max(in_x0 + 0.40, float(tbb["xmin"]) - 0.35)
+                tx1 = min(in_x1 - 0.40, float(tbb["xmax"]) + 0.35)
+                ty0 = max(in_y0 + 0.35, float(tbb["ymin"]) - 0.15)
+                ty1 = min(in_y1 - 0.35, float(tbb["ymax"]) + 0.15)
+            for mh in contract.get("mounting_holes", []):
+                hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
+                if tx0 < hx + top_boss_r + 1.5 and tx1 > hx - top_boss_r - 1.5:
+                    if hy < float(tbb["ymin"]) and ty0 < hy + top_boss_r + 1.55:
+                        ty0 = max(ty0, hy + top_boss_r + 1.55)
+                    if hy > float(tbb["ymax"]) and ty1 > hy - top_boss_r - 1.55:
+                        ty1 = min(ty1, hy - top_boss_r - 1.55)
+                if ty0 < hy + top_boss_r + 1.5 and ty1 > hy - top_boss_r - 1.5:
+                    if hx < float(tbb["xmin"]) and tx0 < hx + top_boss_r + 1.55:
+                        tx0 = max(tx0, hx + top_boss_r + 1.55)
+                    if hx > float(tbb["xmax"]) and tx1 > hx - top_boss_r - 1.55:
+                        tx1 = min(tx1, hx - top_boss_r - 1.55)
+            roof_cutouts.append((f"{pid}_TOOL", tx0, tx1, ty0, ty1))
 
         if direction == "top":
             if p.get("category") == "led" and style == "viewport":
@@ -662,7 +722,16 @@ def build_cnc_enclosure(
             roof_cutouts.append((pid, x0, x1, y0, y1))
             port_records.append({"port_id": pid, "direction": "top", "opening_x": [round(x0, 3), round(x1, 3)], "opening_y": [round(y0, 3), round(y1, 3)]})
 
-        elif direction in side_milled_walls and p["side"] == "top":
+        elif direction in side_milled_walls and p["side"] == "top" and (
+            (prof is not None and prof.get("shape") in ("stadium", "trapezoid"))
+            or any(
+                not (
+                    (float(bb["ymax"] if direction in ("east", "west") else bb["xmax"]) + clr + 2.0) < ps0
+                    or (float(bb["ymin"] if direction in ("east", "west") else bb["xmin"]) - clr - 2.0) > ps1
+                )
+                for ps0, ps1 in profiled_sm_spans.get(direction, [])
+            )
+        ):
             # All top-side ports on a declared 3+2 side-milled wall receive closed analytical filleted openings
             # (R >= 0.45 mm, z_lo concealing FR4 PCB edge) so neighboring ports fuse cleanly!
             if prof is not None:
@@ -717,6 +786,7 @@ def build_cnc_enclosure(
             else:
                 s0, s1 = bb["ymin"] - clr, bb["ymax"] + clr
                 z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
+                open_bottom_shielded_by_dir[direction].append((s0, s1))
             # Add DFA slide-exit clearance along orthogonal axis if a closed side-milled wall requires sliding
             if dfa_slide_need["north"] > 0.0:
                 s1 += max(0.0, dfa_slide_need["north"] - 0.15 - clr)
@@ -732,6 +802,7 @@ def build_cnc_enclosure(
             else:
                 s0, s1 = bb["xmin"] - clr, bb["xmax"] + clr
                 z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
+                open_bottom_shielded_by_dir[direction].append((s0, s1))
             if dfa_slide_need["east"] > 0.0:
                 s1 += max(0.0, dfa_slide_need["east"] - 0.15 - clr)
             if dfa_slide_need["west"] > 0.0:
@@ -996,29 +1067,38 @@ def build_cnc_enclosure(
         sill_relief_z = round(sill_top_z + 0.05, 3)  # 1.63 mm on top_solid (0.05 mm vertical seam gap)
         sill_seam_s = 0.15
         for side, spans in open_bottom_shielded_by_dir.items():
-            if not spans or side in side_milled_walls:
+            if not spans:
                 continue
             lim_lo = (in_y0 + r_in + 0.2) if side in ("east", "west") else (in_x0 + r_in + 0.2)
             lim_hi = (in_y1 - r_in - 0.2) if side in ("east", "west") else (in_x1 - r_in - 0.2)
-            bay_lo = max(lim_lo, min(a for a, _ in spans))
-            bay_hi = min(lim_hi, max(b for _, b in spans))
-            if bay_hi - bay_lo < 2.0:
-                continue
-            if side == "east":
-                sill_box = make_box(in_x1, out_x1, bay_lo, bay_hi, bot_rim_z - 0.5, sill_top_z)
-                top_rel = make_box(in_x1 - 1.0, out_x1 + 2.0, bay_lo - sill_seam_s, bay_hi + sill_seam_s, split_z - 1.0, sill_relief_z)
-            elif side == "west":
-                sill_box = make_box(out_x0, in_x0, bay_lo, bay_hi, bot_rim_z - 0.5, sill_top_z)
-                top_rel = make_box(out_x0 - 2.0, in_x0 + 1.0, bay_lo - sill_seam_s, bay_hi + sill_seam_s, split_z - 1.0, sill_relief_z)
-            elif side == "south":
-                sill_box = make_box(bay_lo, bay_hi, out_y0, in_y0, bot_rim_z - 0.5, sill_top_z)
-                top_rel = make_box(bay_lo - sill_seam_s, bay_hi + sill_seam_s, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, sill_relief_z)
-            else:
-                sill_box = make_box(bay_lo, bay_hi, in_y1, out_y1, bot_rim_z - 0.5, sill_top_z)
-                top_rel = make_box(bay_lo - sill_seam_s, bay_hi + sill_seam_s, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, sill_relief_z)
-            bot_solid = bot_solid.fuse(sill_box)
-            top_solid = top_solid.cut(top_rel)
-            top_solid_pre_chamfer = top_solid_pre_chamfer.cut(top_rel)
+            # Build per-span sills (grouping adjacent open-bottom ports) so side-milled ports on the same wall stay untouched
+            spans_s = sorted(spans)
+            sill_groups: list[tuple[float, float]] = []
+            for a, b in spans_s:
+                if sill_groups and (a - sill_groups[-1][1]) < 4.5 and side not in side_milled_walls:
+                    sill_groups[-1] = (sill_groups[-1][0], max(sill_groups[-1][1], b))
+                else:
+                    sill_groups.append((a, b))
+            for raw_lo, raw_hi in sill_groups:
+                bay_lo = max(lim_lo, raw_lo)
+                bay_hi = min(lim_hi, raw_hi)
+                if bay_hi - bay_lo < 2.0:
+                    continue
+                if side == "east":
+                    sill_box = make_box(in_x1, out_x1, bay_lo, bay_hi, bot_rim_z - 0.5, sill_top_z)
+                    top_rel = make_box(in_x1 - 1.0, out_x1 + 2.0, bay_lo - sill_seam_s, bay_hi + sill_seam_s, split_z - 1.0, sill_relief_z)
+                elif side == "west":
+                    sill_box = make_box(out_x0, in_x0, bay_lo, bay_hi, bot_rim_z - 0.5, sill_top_z)
+                    top_rel = make_box(out_x0 - 2.0, in_x0 + 1.0, bay_lo - sill_seam_s, bay_hi + sill_seam_s, split_z - 1.0, sill_relief_z)
+                elif side == "south":
+                    sill_box = make_box(bay_lo, bay_hi, out_y0, in_y0, bot_rim_z - 0.5, sill_top_z)
+                    top_rel = make_box(bay_lo - sill_seam_s, bay_hi + sill_seam_s, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, sill_relief_z)
+                else:
+                    sill_box = make_box(bay_lo, bay_hi, in_y1, out_y1, bot_rim_z - 0.5, sill_top_z)
+                    top_rel = make_box(bay_lo - sill_seam_s, bay_hi + sill_seam_s, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, sill_relief_z)
+                bot_solid = bot_solid.fuse(sill_box)
+                top_solid = top_solid.cut(top_rel)
+                top_solid_pre_chamfer = top_solid_pre_chamfer.cut(top_rel)
 
     # 4x integral CNC mounting standoffs (clean cylindrical pillars rising from floor to -seat_gap)
     bot_boss_r = float(mnt.get("bottom_boss_od_mm", 5.6)) / 2.0

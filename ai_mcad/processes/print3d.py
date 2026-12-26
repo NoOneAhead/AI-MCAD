@@ -362,6 +362,28 @@ def build_print3d_enclosure(
         if style == "internal_clearance":
             continue
 
+        # Queue top-surface screwdriver tool-access window for dual-axis screw terminal blocks
+        if pir.get("tool_access_direction") == "top" and isinstance(pir.get("tool_access_bbox_mm"), dict):
+            tbb = pir["tool_access_bbox_mm"]
+            tx0 = max(in_x0 + 0.35, float(tbb["xmin"]) - 0.15)
+            tx1 = min(in_x1 - 0.35, float(tbb["xmax"]) + 0.15)
+            ty0 = max(in_y0 + 0.35, float(tbb["ymin"]) - 0.15)
+            ty1 = min(in_y1 - 0.35, float(tbb["ymax"]) + 0.15)
+            for mh in contract.get("mounting_holes", []):
+                hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
+                if tx0 < hx + top_boss_r + 0.2 and tx1 > hx - top_boss_r - 0.2:
+                    if hy < float(tbb["ymin"]) and ty0 < hy + top_boss_r + 0.1:
+                        ty0 = max(ty0, hy + top_boss_r + 0.1)
+                    if hy > float(tbb["ymax"]) and ty1 > hy - top_boss_r - 0.1:
+                        ty1 = min(ty1, hy - top_boss_r - 0.1)
+                if ty0 < hy + top_boss_r + 0.2 and ty1 > hy - top_boss_r - 0.2:
+                    if hx < float(tbb["xmin"]) and tx0 < hx + top_boss_r + 0.1:
+                        tx0 = max(tx0, hx + top_boss_r + 0.1)
+                    if hx > float(tbb["xmax"]) and tx1 > hx - top_boss_r - 0.1:
+                        tx1 = min(tx1, hx - top_boss_r - 0.1)
+            if tx1 - tx0 >= 2.0 and ty1 - ty0 >= 2.0:
+                pending_top_rects.append((f"{pid}_TOOL", tx0, tx1, ty0, ty1))
+
         if style == "cantilever_button" and btn_cfg.get("enabled", True) and direction in ("west", "east", "south", "north"):
             # Compliant vertical top-anchored cantilever side button integrated into the TOP shell!
             # Opens cleanly through the bottom shell wall; flexes inward directly onto the right-angle
