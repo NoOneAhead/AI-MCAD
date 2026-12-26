@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import struct
 from pathlib import Path
 from typing import Any
@@ -363,6 +364,176 @@ def _pack_pcb_meshes(contract: dict[str, Any]) -> tuple[list[dict[str, Any]], di
     return items, {"source": "design-json-envelopes", "triangles": total_tris, "materials": len(items)}
 
 
+_DIRECTION_NORMALS: dict[str, list[float]] = {
+    "east": [1.0, 0.0, 0.0],
+    "west": [-1.0, 0.0, 0.0],
+    "north": [0.0, 1.0, 0.0],
+    "south": [0.0, -1.0, 0.0],
+    "top": [0.0, 0.0, 1.0],
+    "bottom": [0.0, 0.0, -1.0],
+}
+
+
+def format_port_label(port: dict[str, Any]) -> tuple[str, str]:
+    """Derive a concise, human-readable 3D callout label and color tone from contract port metadata.
+
+    Board- and refdes-agnostic: inspects only ``id``, ``category``, ``package_kind``, ``mpn``,
+    ``direction``, and ``actuation_direction``.
+    """
+    pid = str(port.get("id") or "PORT").strip()
+    cat = str(port.get("category") or "port").strip()
+    kind = str(port.get("package_kind") or "").strip()
+    mpn = str(port.get("mpn") or "").strip()
+    direction = str(port.get("direction") or "").strip().lower()
+    act_dir = str(port.get("actuation_direction") or direction or "").strip().lower()
+
+    pid_u = pid.upper()
+    combined = f"{pid} {kind} {mpn}".upper()
+    tokens = set(re.split(r"[^A-Z0-9]+", combined))
+    pid_tokens = set(re.split(r"[^A-Z0-9]+", pid_u))
+
+    if cat == "button":
+        dir_hint = f" ({act_dir})" if act_dir else ""
+        return f"{pid} · BTN{dir_hint}", "control"
+
+    if cat == "led":
+        return f"{pid} · LED", "control"
+
+    if (
+        "MICRO_HDMI" in combined
+        or "MICROHDMI" in combined
+        or "HDMI-D" in combined
+        or "HDMI_D" in combined
+        or ("HDMI" in combined and ("MICRO" in tokens or "TYPED" in tokens))
+    ):
+        return f"{pid} · Micro-HDMI", "display"
+
+    if "HDMI" in combined:
+        return f"{pid} · HDMI", "display"
+
+    if (
+        "USBC" in combined
+        or "USB_C" in combined
+        or "USB-C" in combined
+        or "TYPE_C" in combined
+        or "TYPEC" in combined
+        or "USB4110" in combined
+        or "USB4105" in combined
+    ):
+        return f"{pid} · USB-C", "power"
+
+    if "USB3" in combined or "USB_3" in combined or "USB-3" in combined:
+        return f"{pid} · USB 3.0", "io"
+
+    if "USB2" in combined or "USB_2" in combined or "USB-2" in combined:
+        return f"{pid} · USB 2.0", "io"
+
+    if "USB" in combined:
+        return f"{pid} · USB", "io"
+
+    if (
+        "RJ45" in combined
+        or "ETH" in tokens
+        or "GBE" in tokens
+        or "ETHERNET" in combined
+        or "MAGJACK" in combined
+    ):
+        return f"{pid} · RJ45 GbE", "io"
+
+    if (
+        cat == "card_slot"
+        or "MICROSD" in combined
+        or "MICRO_SD" in combined
+        or "SDCARD" in combined
+        or "SD_CARD" in combined
+        or "SD" in tokens
+    ):
+        return f"{pid} · microSD", "storage"
+
+    if "PCIE" in combined:
+        return f"{pid} · PCIe FPC", "bus"
+
+    # Check DSI before CSI so shared MIPI FPC footprints (e.g. MIPI_CSI_FPC_ZIF on a DSI port) label accurately
+    if "DSI" in pid_u or "DSI" in tokens:
+        return f"{pid} · MIPI-DSI", "display"
+
+    if "CSI" in pid_u or "CSI" in tokens or "MIPI_CSI" in combined:
+        return f"{pid} · MIPI-CSI", "display"
+
+    if "GPIO" in combined or "HAT" in tokens:
+        if "40P" in combined or "GPIO40" in combined or "40" in tokens:
+            return f"{pid} · GPIO 40P", "bus"
+        return f"{pid} · GPIO", "bus"
+
+    if "FAN" in pid_tokens or "FAN" in tokens:
+        return f"{pid} · FAN", "power"
+
+    if "UART" in combined:
+        return f"{pid} · UART", "bus"
+
+    if "SWD" in tokens:
+        return f"{pid} · SWD", "bus"
+
+    if "JTAG" in tokens:
+        return f"{pid} · JTAG", "bus"
+
+    return f"{pid} ({cat})", "generic"
+
+
+def build_port_labels(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    """Generate contract-driven 3D port callout anchors and outward offset positions."""
+    labels: list[dict[str, Any]] = []
+    for p in contract.get("ports", []):
+        bb = p.get("bbox_mm")
+        if not isinstance(bb, dict):
+            continue
+        direction = str(p.get("direction") or "top").strip().lower()
+        normal = _DIRECTION_NORMALS.get(direction, [0.0, 0.0, 1.0])
+        cx = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+        cy = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+        cz = 0.5 * (float(bb["zmin"]) + float(bb["zmax"]))
+
+        if direction == "east":
+            anchor = [float(bb["xmax"]), cy, cz]
+            offset = 3.0
+        elif direction == "west":
+            anchor = [float(bb["xmin"]), cy, cz]
+            offset = 3.0
+        elif direction == "north":
+            anchor = [cx, float(bb["ymax"]), cz]
+            offset = 3.0
+        elif direction == "south":
+            anchor = [cx, float(bb["ymin"]), cz]
+            offset = 3.0
+        elif direction == "bottom":
+            anchor = [cx, cy, float(bb["zmin"])]
+            offset = 3.2
+        else:
+            anchor = [cx, cy, float(bb["zmax"])]
+            offset = 3.2
+
+        label_anchor = [
+            anchor[0] + normal[0] * offset,
+            anchor[1] + normal[1] * offset,
+            anchor[2] + normal[2] * offset,
+        ]
+        label_text, tone = format_port_label(p)
+        labels.append(
+            {
+                "id": str(p["id"]),
+                "label": label_text,
+                "category": str(p.get("category") or "port"),
+                "tone": tone,
+                "direction": direction,
+                "actuation_direction": p.get("actuation_direction"),
+                "anchor_mm": [round(v, 3) for v in anchor],
+                "label_anchor_mm": [round(v, 3) for v in label_anchor],
+                "normal": normal,
+            }
+        )
+    return labels
+
+
 def build_webgl_viewer(
     contract: dict[str, Any],
     process_bundles: dict[str, dict[str, Any]],
@@ -412,6 +583,7 @@ def build_webgl_viewer(
         }
 
     board = contract["board"]
+    port_labels = build_port_labels(contract)
     scene_data = {
         "board_name": contract["source"]["board_name"],
         "contract_sha256": contract["contract_sha256"],
@@ -419,6 +591,7 @@ def build_webgl_viewer(
         "component_count": board["component_count"],
         "pcb_model_meta": pcb_meta,
         "pcb_meshes": pcb_meshes,
+        "port_labels": port_labels,
         "processes": proc_payload,
         "process_order": list(proc_payload.keys()),
     }
@@ -534,6 +707,66 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     cursor: grab;
   }
   #glCanvas:active { cursor: grabbing; }
+  .label-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 6;
+  }
+  .label-lines {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+  .label-layer {
+    position: absolute;
+    inset: 0;
+  }
+  .port-pill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform: translate(-50%, -50%);
+    background: rgba(11, 17, 27, 0.86);
+    backdrop-filter: blur(4px);
+    color: #f1f5f9;
+    border: 1px solid #475569;
+    border-radius: 999px;
+    padding: 2px 8px 2px 7px;
+    font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    will-change: transform;
+  }
+  .port-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .port-pill.tone-display { border-color: rgba(34, 211, 238, 0.78); color: #cffafe; }
+  .port-pill.tone-display .dot { background: #22d3ee; }
+  .port-pill.tone-power { border-color: rgba(251, 191, 36, 0.80); color: #fef3c7; }
+  .port-pill.tone-power .dot { background: #fbbf24; }
+  .port-pill.tone-io { border-color: rgba(96, 165, 250, 0.78); color: #dbeafe; }
+  .port-pill.tone-io .dot { background: #60a5fa; }
+  .port-pill.tone-control { border-color: rgba(52, 211, 153, 0.80); color: #d1fae5; }
+  .port-pill.tone-control .dot { background: #34d399; }
+  .port-pill.tone-storage { border-color: rgba(167, 139, 250, 0.78); color: #ede9fe; }
+  .port-pill.tone-storage .dot { background: #a78bfa; }
+  .port-pill.tone-bus { border-color: rgba(129, 140, 248, 0.78); color: #e0e7ff; }
+  .port-pill.tone-bus .dot { background: #818cf8; }
+  .port-pill.tone-generic { border-color: rgba(148, 163, 184, 0.72); color: #e2e8f0; }
+  .port-pill.tone-generic .dot { background: #94a3b8; }
   .cam-bar {
     position: absolute;
     top: 14px;
@@ -704,6 +937,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <main>
   <div class="viewport-wrap">
     <canvas id="glCanvas"></canvas>
+    <div class="label-overlay" id="labelOverlay">
+      <svg class="label-lines" id="labelLines"></svg>
+      <div class="label-layer" id="labelLayer"></div>
+    </div>
     <div class="cam-bar">
       <button class="cam-btn active" data-view="iso">等轴测 Iso</button>
       <button class="cam-btn" data-view="top">俯视 Top</button>
@@ -723,9 +960,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   <aside>
     <div class="card">
       <h3>透视与爆炸视图</h3>
-      <div class="ctrl-row">
+      <div class="ctrl-row" style="flex-wrap:wrap;gap:6px 10px">
         <label><input type="checkbox" id="chkShowShell" checked /> 显示外壳</label>
-        <label><input type="checkbox" id="chkShowPcb" checked /> 显示 PCB (75器件)</label>
+        <label><input type="checkbox" id="chkShowPcb" checked /> <span id="lblShowPcb">显示 PCB</span></label>
+        <label><input type="checkbox" id="chkShowLabels" checked /> Port Labels</label>
       </div>
       <div class="ctrl-row">
         <span>外壳不透明度</span>
@@ -1073,6 +1311,7 @@ const state = {
   activeProc: SCENE.process_order[0],
   showShell: true,
   showPcb: true,
+  showLabels: true,
   opacity: 1.0,
   explode: 0.0,
   clipXOn: false, clipXVal: 42.5,
@@ -1087,10 +1326,207 @@ const state = {
 let needsDraw = true;
 function requestDraw() { needsDraw = true; }
 
+// --- Contract-driven 3D Port Callout Overlay (100% offline SVG + DOM) ---
+const TONE_STROKES = {
+  display: "#22d3ee",
+  power: "#fbbf24",
+  io: "#60a5fa",
+  control: "#34d399",
+  storage: "#a78bfa",
+  bus: "#818cf8",
+  generic: "#94a3b8",
+};
+const PORT_LABELS = Array.isArray(SCENE.port_labels) ? SCENE.port_labels : [];
+const labelOverlayEl = document.getElementById("labelOverlay");
+const labelLinesEl = document.getElementById("labelLines");
+const labelLayerEl = document.getElementById("labelLayer");
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const labelNodes = PORT_LABELS.map(item => {
+  const stroke = TONE_STROKES[item.tone] || TONE_STROKES.generic;
+  const line = document.createElementNS(SVG_NS, "line");
+  line.setAttribute("stroke", stroke);
+  line.setAttribute("stroke-width", "1.2");
+  line.setAttribute("stroke-opacity", "0.82");
+  line.setAttribute("stroke-linecap", "round");
+  line.style.display = "none";
+  labelLinesEl.appendChild(line);
+
+  const dot = document.createElementNS(SVG_NS, "circle");
+  dot.setAttribute("r", "2.6");
+  dot.setAttribute("fill", stroke);
+  dot.setAttribute("stroke", "#0b111b");
+  dot.setAttribute("stroke-width", "1.0");
+  dot.style.display = "none";
+  labelLinesEl.appendChild(dot);
+
+  const pill = document.createElement("div");
+  pill.className = "port-pill tone-" + (item.tone || "generic");
+  pill.dataset.portId = item.id;
+  const dotSpan = document.createElement("span");
+  dotSpan.className = "dot";
+  const textSpan = document.createElement("span");
+  textSpan.textContent = item.label;
+  pill.appendChild(dotSpan);
+  pill.appendChild(textSpan);
+  pill.style.display = "none";
+  labelLayerEl.appendChild(pill);
+
+  return {
+    item,
+    line,
+    dot,
+    pill,
+    estW: Math.max(66, item.label.length * 6.7 + 22),
+    estH: 21,
+  };
+});
+
+function projectToScreen(pt, vp, cssW, cssH) {
+  const x = pt[0], y = pt[1], z = pt[2];
+  const cx = vp[0]*x + vp[4]*y + vp[8]*z + vp[12];
+  const cy = vp[1]*x + vp[5]*y + vp[9]*z + vp[13];
+  const cz = vp[2]*x + vp[6]*y + vp[10]*z + vp[14];
+  const cw = vp[3]*x + vp[7]*y + vp[11]*z + vp[15];
+  if (cw <= 0.001) return null;
+  const ndcX = cx / cw, ndcY = cy / cw, ndcZ = cz / cw;
+  if (ndcZ < -1.0 || ndcZ > 1.0) return null;
+  return {
+    x: (ndcX * 0.5 + 0.5) * cssW,
+    y: (0.5 - ndcY * 0.5) * cssH,
+    depth: ndcZ,
+  };
+}
+
+function updatePortLabels(vp, camPos) {
+  if (!state.showLabels || !PORT_LABELS.length) {
+    labelOverlayEl.style.display = "none";
+    return;
+  }
+  labelOverlayEl.style.display = "block";
+  const cssW = canvas.clientWidth || 1;
+  const cssH = canvas.clientHeight || 1;
+  const visible = [];
+
+  for (const node of labelNodes) {
+    const it = node.item;
+    const a = it.anchor_mm;
+    const la = it.label_anchor_mm;
+    const n = it.normal || [0, 0, 1];
+
+    // Hide labels whose anchor is cut away by active clipping planes
+    if (
+      (state.clipXOn && a[0] > state.clipXVal) ||
+      (state.clipYOn && a[1] > state.clipYVal) ||
+      (state.clipZOn && a[2] > state.clipZVal)
+    ) {
+      node.pill.style.display = "none";
+      node.line.style.display = "none";
+      node.dot.style.display = "none";
+      continue;
+    }
+
+    // Back-face culling: automatically hide labels facing away from camera
+    const vx = camPos[0] - a[0], vy = camPos[1] - a[1], vz = camPos[2] - a[2];
+    const vLen = Math.hypot(vx, vy, vz) || 1.0;
+    const facing = (n[0] * vx + n[1] * vy + n[2] * vz) / vLen;
+    if (facing < -0.14) {
+      node.pill.style.display = "none";
+      node.line.style.display = "none";
+      node.dot.style.display = "none";
+      continue;
+    }
+
+    const pa = projectToScreen(a, vp, cssW, cssH);
+    const pl = projectToScreen(la, vp, cssW, cssH);
+    if (!pa || !pl || pa.x < -30 || pa.x > cssW + 30 || pa.y < -30 || pa.y > cssH + 30) {
+      node.pill.style.display = "none";
+      node.line.style.display = "none";
+      node.dot.style.display = "none";
+      continue;
+    }
+
+    let dx = pl.x - pa.x;
+    let dy = pl.y - pa.y;
+    const dLen = Math.hypot(dx, dy);
+    let lx = pl.x;
+    let ly = pl.y;
+    // Guarantee a crisp visible leader stub even when viewing dead-on along the port normal
+    const minLeader = 20.0;
+    if (dLen < minLeader) {
+      if (dLen > 0.5) {
+        lx = pa.x + (dx / dLen) * minLeader;
+        ly = pa.y + (dy / dLen) * minLeader;
+      } else {
+        ly = pa.y - minLeader;
+      }
+    }
+
+    visible.push({
+      node,
+      ax: pa.x,
+      ay: pa.y,
+      lx,
+      ly,
+      origY: ly,
+      w: node.estW,
+      h: node.estH,
+    });
+  }
+
+  // Deterministic lightweight vertical anti-overlap staggering (keeps tight South USB-C / HDMI0 / HDMI1 legible)
+  visible.sort((u, v) => (u.origY - v.origY) || (u.lx - v.lx) || u.node.item.id.localeCompare(v.node.item.id));
+  const padX = 6.0;
+  const padY = 4.0;
+  for (let iter = 0; iter < 6; iter++) {
+    let moved = false;
+    for (let i = 0; i < visible.length; i++) {
+      for (let j = i + 1; j < visible.length; j++) {
+        const a = visible[i];
+        const b = visible[j];
+        const minDx = (a.w + b.w) * 0.5 + padX;
+        const minDy = (a.h + b.h) * 0.5 + padY;
+        if (Math.abs(a.lx - b.lx) < minDx && Math.abs(a.ly - b.ly) < minDy) {
+          const push = (minDy - Math.abs(a.ly - b.ly)) * 0.52 + 0.5;
+          if (a.ly <= b.ly) {
+            a.ly -= push;
+            b.ly += push;
+          } else {
+            a.ly += push;
+            b.ly -= push;
+          }
+          moved = true;
+        }
+      }
+    }
+    for (const v of visible) {
+      const halfW = v.w * 0.5 + 8;
+      v.lx = Math.max(halfW, Math.min(cssW - halfW, v.lx));
+      v.ly = Math.max(58, Math.min(cssH - 44, v.ly));
+    }
+    if (!moved) break;
+  }
+
+  for (const v of visible) {
+    const n = v.node;
+    n.pill.style.display = "flex";
+    n.pill.style.transform = `translate(${v.lx.toFixed(1)}px, ${v.ly.toFixed(1)}px) translate(-50%, -50%)`;
+    n.line.style.display = "block";
+    n.line.setAttribute("x1", v.ax.toFixed(1));
+    n.line.setAttribute("y1", v.ay.toFixed(1));
+    n.line.setAttribute("x2", v.lx.toFixed(1));
+    n.line.setAttribute("y2", v.ly.toFixed(1));
+    n.dot.style.display = "block";
+    n.dot.setAttribute("cx", v.ax.toFixed(1));
+    n.dot.setAttribute("cy", v.ay.toFixed(1));
+  }
+}
+
 // --- Populate UI Header & Process Tabs ---
 document.getElementById("boardPill").textContent =
   `${SCENE.board_name} · ${SCENE.board_mm[0]}×${SCENE.board_mm[1]}×${SCENE.board_mm[2]} mm · ${SCENE.component_count} 器件`;
 document.getElementById("shaPill").textContent = "SHA256 " + SCENE.contract_sha256.slice(0, 12);
+document.getElementById("lblShowPcb").textContent = `显示 PCB (${SCENE.component_count}器件)`;
 
 const tabsEl = document.getElementById("procTabs");
 for (const k of SCENE.process_order) {
@@ -1135,7 +1571,7 @@ function updateInfoPanels() {
 
   const rows = [
     ["PCB 3D 几何来源", `<span style="color:#38bdf8">${pcbTag}</span>`],
-    ["PCB 干涉体积 (75器件)", `<span class="${v.interference_volume_mm3 === 0 ? "badge-pass" : "badge-fail"}">${iv} mm³</span>`],
+    ["PCB 干涉体积 (" + SCENE.component_count + "器件)", `<span class="${v.interference_volume_mm3 === 0 ? "badge-pass" : "badge-fail"}">${iv} mm³</span>`],
     ["壳体自干涉体积", `${(v.self_interference_volume_mm3 ?? 0).toFixed(4)} mm³`],
     ["安装孔同轴度偏差", coax],
     ["接口开窗净距校验", v.port_clearances?.passed ? '<span class="badge-pass">PASS</span>' : '<span class="badge-fail">FAIL</span>'],
@@ -1173,6 +1609,15 @@ function updateInfoPanels() {
 const $ = id => document.getElementById(id);
 $("chkShowShell").onchange = e => { state.showShell = e.target.checked; requestDraw(); };
 $("chkShowPcb").onchange = e => { state.showPcb = e.target.checked; requestDraw(); };
+function setShowLabels(flag) {
+  state.showLabels = !!flag;
+  $("chkShowLabels").checked = state.showLabels;
+  if (!state.showLabels) {
+    labelOverlayEl.style.display = "none";
+  }
+  requestDraw();
+}
+$("chkShowLabels").onchange = e => setShowLabels(e.target.checked);
 
 function setOpacityPct(pct) {
   state.opacity = pct / 100.0;
@@ -1291,6 +1736,8 @@ window.__AI_MCAD_VIEWER__ = {
   selectProcess,
   setOpacityPct,
   setExplodePct,
+  setShowLabels,
+  getPortLabels: () => PORT_LABELS.map(p => ({ ...p })),
   setClip(xOn, xVal, yOn, yVal, zOn, zVal) {
     state.clipXOn = !!xOn; if (xVal !== undefined) state.clipXVal = xVal;
     state.clipYOn = !!yOn; if (yVal !== undefined) state.clipYVal = yVal;
@@ -1394,6 +1841,9 @@ function render() {
       gl.depthMask(true);
       gl.disable(gl.BLEND);
     }
+
+    // 4. Sync 3D port callout overlay with exact frame view-projection matrix
+    updatePortLabels(vp, camPos);
   }
   requestAnimationFrame(render);
 }
