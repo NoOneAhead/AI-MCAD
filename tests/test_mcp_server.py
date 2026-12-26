@@ -53,11 +53,12 @@ def test_mcp_end_to_end_tool_flow_positive(tmp_path):
     assert b_out["assembly_verification"]["passed"] is True
     assert b_out["assembly_verification"]["interference_volume_mm3"] == 0.0
 
-    # Independent audit_dfm tool on exported STEP
+    # Independent audit_dfm tool on exported STEP (passing declared IR machining policy)
     a_out = mcp_server.audit_dfm(
         process="cnc_3axis",
         step_path=b_out["artifacts"]["top_step"],
         part_name="cnc_top_armor",
+        policy=p_out["ir"]["dfm_policy"],
     )
     assert a_out["passed"] is True
 

@@ -54,8 +54,12 @@ def run_rpi5_benchmark(
         res = builder(contract, ir, out)
         ver = verify_assembly(contract, res["solids"], ir=ir, output_path=out / "assembly_verification.json")
 
+        display_title = title
+        if proc_key == "cnc_3axis" and len((ir.get("dfm_policy") or {}).get("machining_setups") or []) > 2:
+            display_title = "CNC Aluminum (3+2 Axis, 6061-T6)"
+
         bundles[proc_key] = {
-            "title": title,
+            "title": display_title,
             "material": (ir.get("material") or {}).get("name", ""),
             "solids": res["solids"],
             "metrics": res["metrics"],

@@ -267,8 +267,11 @@ def build_viewer(
             ir = _propose_ir(contract, pk)
             res = _select_builder(pk)(contract, ir, output_dir=None)
             ver = _verify_assembly(contract, res["solids"], ir=ir)
+            title = titles.get(pk, pk)
+            if pk == "cnc_3axis" and len((ir.get("dfm_policy") or {}).get("machining_setups") or []) > 2:
+                title = "CNC Aluminum (3+2 Axis, 6061-T6)"
             bundles[pk] = {
-                "title": titles.get(pk, pk),
+                "title": title,
                 "material": (ir.get("material") or {}).get("name", ""),
                 "solids": res["solids"],
                 "metrics": res["metrics"],

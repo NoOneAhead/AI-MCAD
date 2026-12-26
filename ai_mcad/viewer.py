@@ -1655,6 +1655,12 @@ function updateInfoPanels() {
   if (m.k_factor !== undefined) {
     rows.push(["K-Factor / BA(90°)", `${m.k_factor} / ${m.bend_allowance_90_mm} mm`]);
   }
+  if (Array.isArray(m.machining_setups) && m.machining_setups.length) {
+    rows.push(["CNC 加工工位", m.machining_setups.map(s => s.toUpperCase()).join(" / ")]);
+  }
+  if (m.outer_chamfer_enabled) {
+    rows.push(["侧铣口高光倒角", `${m.outer_chamfer_mm} mm × 45°`]);
+  }
   document.getElementById("verifyMetrics").innerHTML = rows.map(([k, val]) => `<div class="k">${k}</div><div class="v">${val}</div>`).join("");
 
   const dfmEl = document.getElementById("dfmList");

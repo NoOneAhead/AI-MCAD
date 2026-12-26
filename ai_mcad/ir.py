@@ -63,7 +63,7 @@ def _default_ports_ir(contract: dict[str, Any], process: str) -> list[dict[str, 
         elif cat == "shielded_io":
             prof = p.get("opening_profile") or {}
             if process == "cnc_3axis":
-                clearance = 0.45 if prof.get("shape") in ("stadium", "trapezoid") else 0.50
+                clearance = 0.40 if prof.get("shape") in ("stadium", "trapezoid") else 0.50
             else:
                 clearance = 0.40
         elif cat == "card_slot":
@@ -193,6 +193,17 @@ def propose_enclosure_ir(
         }
 
     elif process == "cnc_3axis":
+        dir_to_setup = {"east": "+x", "west": "-x", "north": "+y", "south": "-y"}
+        cnc_setups = ["+z", "-z"]
+        for p in contract.get("ports", []):
+            prof = p.get("opening_profile") or {}
+            pdir = str(p.get("direction") or "")
+            if prof.get("shape") in ("stadium", "trapezoid") and pdir in dir_to_setup:
+                setup = dir_to_setup[pdir]
+                if setup not in cnc_setups:
+                    cnc_setups.append(setup)
+        has_side_milling = len(cnc_setups) > 2
+
         ir = {
             "schema": IR_SCHEMA,
             "name": board_name,
@@ -209,21 +220,22 @@ def propose_enclosure_ir(
                 "anodize": "Type II Black/Space-Gray",
             },
             "machining": {
-                "axes": 3,
-                "setups": ["+Z", "-Z"],
+                "axes": "3+2" if has_side_milling else 3,
+                "setups": [s.upper() for s in cnc_setups],
                 "min_endmill_diameter_mm": 3.0,
                 "min_internal_corner_radius_mm": 1.5,
+                "side_milling_min_endmill_diameter_mm": 0.8 if has_side_milling else 3.0,
                 "fin_endmill_diameter_mm": 3.0,
             },
             "enclosure": {
-                "architecture": "thermal_armor_two_piece",
+                "architecture": "unibody_thermal_armor_3plus2" if has_side_milling else "thermal_armor_two_piece",
                 "wall_thickness_mm": 1.7,
                 "floor_thickness_mm": 2.5,
                 "roof_base_thickness_mm": 3.0,
                 "pcb_xy_clearance_mm": 0.45,
                 "bottom_clearance_mm": round(max(3.0, max_bot + 1.15), 2),
                 "top_clearance_mm": 1.6,
-                "split_z_mm": round(bt + 0.05, 2),
+                "split_z_mm": 0.15 if has_side_milling else round(bt + 0.05, 2),
                 "outer_corner_radius_mm": 3.5,
                 "inner_corner_radius_mm": 1.6,
             },
@@ -266,7 +278,10 @@ def propose_enclosure_ir(
                 },
             },
             "dfm_policy": {
+                "machining_setups": cnc_setups,
                 "min_internal_corner_radius_mm": 1.5,
+                "side_milling_min_corner_radius_mm": 0.40,
+                "side_port_chamfer_mm": 0.25,
                 "max_cavity_aspect_ratio": 4.0,
                 "forbid_3axis_undercuts": True,
                 "min_wall_thickness_mm": 1.5,

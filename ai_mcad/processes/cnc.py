@@ -25,6 +25,7 @@ from ..geometry import (
     export_step,
     make_box,
     make_cylinder,
+    make_filleted_port_profile_solid,
     make_rounded_box,
     plan_flush_bezel_groups,
     solid_bbox_mm,
@@ -211,6 +212,62 @@ def _fillet_concave_vertical_edges(shape: cq.Solid, radius: float) -> cq.Solid:
     return cur
 
 
+def _chamfer_side_port_outer_mouth(
+    solid: cq.Solid,
+    direction: str,
+    wall_outer: float,
+    s0: float,
+    s1: float,
+    z0: float,
+    z1: float,
+    chamfer_mm: float,
+) -> tuple[cq.Solid, bool]:
+    """Apply a crisp 45° CNC highlight chamfer around a closed side-milled port outer mouth."""
+    if chamfer_mm <= 0.02:
+        return solid, False
+
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    edge_map = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(solid.wrapped, TopAbs_EDGE, edge_map)
+    tol = 0.05
+    margin = 0.25
+    target_edges = []
+    for idx in range(1, edge_map.Extent() + 1):
+        e = TopoDS.Edge_s(edge_map.FindKey(idx))
+        ebb = solid_bbox_mm(cq.Shape.cast(e))
+        if direction in ("south", "north"):
+            on_outer = abs(ebb["ymin"] - wall_outer) < tol and abs(ebb["ymax"] - wall_outer) < tol
+            in_span = ebb["xmin"] >= s0 - margin and ebb["xmax"] <= s1 + margin
+        else:
+            on_outer = abs(ebb["xmin"] - wall_outer) < tol and abs(ebb["xmax"] - wall_outer) < tol
+            in_span = ebb["ymin"] >= s0 - margin and ebb["ymax"] <= s1 + margin
+        in_z = ebb["zmin"] >= z0 - margin and ebb["zmax"] <= z1 + margin
+        if on_outer and in_span and in_z:
+            target_edges.append(e)
+
+    if not target_edges:
+        return solid, False
+
+    try:
+        mk = BRepFilletAPI_MakeChamfer(solid.wrapped)
+        for e in target_edges:
+            mk.Add(chamfer_mm, e)
+        mk.Build()
+        if mk.IsDone():
+            res = cq.Shape.cast(mk.Shape())
+            sols = cq.Workplane(obj=res).solids().vals()
+            if len(sols) == 1:
+                return sols[0], True
+    except Exception:
+        pass
+    return solid, False
+
+
 def build_cnc_enclosure(
     contract: dict[str, Any],
     ir: dict[str, Any],
@@ -226,20 +283,39 @@ def build_cnc_enclosure(
     max_top_z = float(contract["height_limits"]["max_top_z_mm"])
 
     enc = ir["enclosure"]
+    policy = ir.get("dfm_policy") or {}
     wall = float(enc["wall_thickness_mm"])
     floor_t = float(enc.get("floor_thickness_mm", wall))
     roof_base_t = float(enc.get("roof_base_thickness_mm", 3.0))
     xy_clr = float(enc["pcb_xy_clearance_mm"])
     bot_clr = float(enc["bottom_clearance_mm"])
     top_clr = float(enc["top_clearance_mm"])
-    # Lower CNC baseplate rim rises to bt - 0.02 (1.58 mm) to conceal the FR4 PCB substrate edge
-    # while preserving zero collision with all top-side metallic connector shells (z >= 1.65 mm).
-    bot_rim_z = round(bt - 0.02, 3)
-    split_z = round(bot_rim_z + 0.05, 3)
+
+    setup_to_wall = {"+x": "east", "-x": "west", "+y": "north", "-y": "south"}
+    machining_setups = [str(s).strip().lower() for s in (policy.get("machining_setups") or ["+z", "-z"])]
+    side_milled_walls = {setup_to_wall[s] for s in machining_setups if s in setup_to_wall}
+    has_side_milling = len(side_milled_walls) > 0
+    side_min_r = float(policy.get("side_milling_min_corner_radius_mm", 0.40))
+    side_port_fillet_r = max(0.45, side_min_r + 0.05)
+    side_port_chamfer_mm = float(policy.get("side_port_chamfer_mm", 0.25))
+
+    if has_side_milling:
+        # 3+2-axis Unibody CNC Armor: top armor wraps smoothly down to Z=0.15 mm (1.47 mm continuous
+        # aluminum beam below z_lo=1.62 mm side-milled ports, zero seam near ports); bottom cover is
+        # a flat plate at Z=0.00 mm leaving a 0.15 mm precision assembly seam (0.000 mm³ self-interference).
+        bot_rim_z = 0.0
+        split_z = 0.15
+    else:
+        # Pure 3-axis 2-setup (+Z/-Z): lower CNC baseplate rim rises to bt - 0.02 (1.58 mm) to conceal
+        # the FR4 PCB substrate edge while preserving zero collision with top-side connector shells.
+        bot_rim_z = round(bt - 0.02, 3)
+        split_z = round(bot_rim_z + 0.05, 3)
+
     r_out = float(enc.get("outer_corner_radius_mm", 3.5))
     r_in = float(enc.get("inner_corner_radius_mm", 2.0))
 
-    policy_min_r = float((ir.get("dfm_policy") or {}).get("min_internal_corner_radius_mm", 1.5))
+    policy_min_r = float(policy.get("min_internal_corner_radius_mm", 1.5))
+    max_ar_req = float(policy.get("max_cavity_aspect_ratio", 4.0))
     min_r = max(1.55, policy_min_r + 0.1)
     # Keep rounded cavity corners clear of sharp 90° PCB corners:
     # r * (1 - 1/sqrt(2)) <= xy_clr  =>  r <= xy_clr / (1 - 1/sqrt(2)).
@@ -342,19 +418,20 @@ def build_cnc_enclosure(
         cz = ti["contact_zone_mm"]
         adjusted_zones.append((ti, float(cz["xmin"]), float(cz["xmax"]), float(cz["ymin"]), float(cz["ymax"])))
 
-    # If two thermal bosses sit side-by-side with a narrow gap (< 4.2 mm), inset slightly to guarantee aspect <= 3.6
+    # Ensure spacing between adjacent thermal bosses satisfies CNC-03 cavity depth-to-width aspect ratio <= max_ar_req
+    min_boss_gap = max(4.4, (in_z1 - split_z) / max(2.5, max_ar_req - 0.45))
     for i in range(len(adjusted_zones)):
         for j in range(i + 1, len(adjusted_zones)):
             ti_a, ax0, ax1, ay0, ay1 = adjusted_zones[i]
             ti_b, bx0, bx1, by0, by1 = adjusted_zones[j]
             y_overlap = not (ay1 <= by0 or by1 <= ay0)
             if y_overlap:
-                if ax1 < bx0 and (bx0 - ax1) < 4.4:
-                    delta = (4.4 - (bx0 - ax1)) / 2.0
+                if ax1 < bx0 and (bx0 - ax1) < min_boss_gap:
+                    delta = (min_boss_gap - (bx0 - ax1)) / 2.0
                     adjusted_zones[i] = (ti_a, ax0, ax1 - delta, ay0, ay1)
                     adjusted_zones[j] = (ti_b, bx0 + delta, bx1, by0, by1)
-                elif bx1 < ax0 and (ax0 - bx1) < 4.4:
-                    delta = (4.4 - (ax0 - bx1)) / 2.0
+                elif bx1 < ax0 and (ax0 - bx1) < min_boss_gap:
+                    delta = (min_boss_gap - (ax0 - bx1)) / 2.0
                     adjusted_zones[j] = (ti_b, bx0, bx1 - delta, by0, by1)
                     adjusted_zones[i] = (ti_a, ax0 + delta, ax1, ay0, ay1)
 
@@ -422,9 +499,12 @@ def build_cnc_enclosure(
     port_map = {p["id"]: p for p in contract.get("ports", [])}
     port_records: list[dict[str, Any]] = []
 
-    # Collect side port openings by wall so closely adjacent ports can maintain >= 2.0 mm aluminum pillars
-    # (or merge cleanly into a single CNC-machinable bay if gap < 2.0 mm)
+    # Collect side port openings by wall:
+    # - Ports on declared 3+2 side-milled walls with stadium/trapezoid profile get closed filleted side-milled holes
+    # - Remaining top-side ports use clean -Z open-bottom cutouts (with optional raised FR4-hiding bottom sill)
     side_ports: dict[str, list[tuple[str, float, float, float, float]]] = {"east": [], "south": [], "west": [], "north": []}
+    side_milled_ports: list[dict[str, Any]] = []
+    open_bottom_shielded_by_dir: dict[str, list[tuple[float, float]]] = {"east": [], "south": [], "west": [], "north": []}
 
     for pir in ir.get("ports", []):
         pid = pir["port_id"]
@@ -432,6 +512,7 @@ def build_cnc_enclosure(
             continue
         p = port_map[pid]
         bb = p["bbox_mm"]
+        prof = p.get("opening_profile")
         clr = float(pir.get("clearance_mm", 0.9))
         direction = pir["direction"]
         style = pir.get("style", "cutout")
@@ -456,20 +537,47 @@ def build_cnc_enclosure(
             roof_cutouts.append((pid, x0, x1, y0, y1))
             port_records.append({"port_id": pid, "direction": "top", "opening_x": [round(x0, 3), round(x1, 3)], "opening_y": [round(y0, 3), round(y1, 3)]})
 
+        elif (
+            direction in side_milled_walls
+            and p["side"] == "top"
+            and prof is not None
+            and prof.get("shape") in ("stadium", "trapezoid")
+        ):
+            # Queue closed conformal 3+2 side-milled port (analytical R >= 0.45 mm cylinders, z_lo = bt + 0.02)
+            s0 = float(prof["s_min_mm"]) - clr
+            s1 = float(prof["s_max_mm"]) + clr
+            z0 = max(bt + 0.02, float(prof["z_min_mm"]) - min(clr, 0.14))
+            z1 = min(in_z1 - 0.2, float(prof["z_max_mm"]) + clr)
+            side_milled_ports.append(
+                {
+                    "port_id": pid,
+                    "direction": direction,
+                    "profile": prof,
+                    "shape": prof["shape"],
+                    "clearance_mm": clr,
+                    "s0": s0,
+                    "s1": s1,
+                    "z0": z0,
+                    "z1": z1,
+                }
+            )
+
         elif direction in ("east", "west") and p["side"] == "top":
-            prof = p.get("opening_profile")
             if prof is not None:
                 s0, s1 = float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr
                 z1 = min(in_z1 - 0.2, float(prof["z_max_mm"]) + max(clr, 0.50))
+                if p.get("category") == "shielded_io":
+                    open_bottom_shielded_by_dir[direction].append((s0, s1))
             else:
                 s0, s1 = bb["ymin"] - clr, bb["ymax"] + clr
                 z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
             side_ports[direction].append((pid, s0, s1, split_z - 1.0, z1))
         elif direction in ("south", "north") and p["side"] == "top":
-            prof = p.get("opening_profile")
             if prof is not None:
                 s0, s1 = float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr
                 z1 = min(in_z1 - 0.2, float(prof["z_max_mm"]) + max(clr, 0.50))
+                if p.get("category") == "shielded_io":
+                    open_bottom_shielded_by_dir[direction].append((s0, s1))
             else:
                 s0, s1 = bb["xmin"] - clr, bb["xmax"] + clr
                 z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
@@ -559,15 +667,103 @@ def build_cnc_enclosure(
                     {"port_id": pid, "direction": side, "span_mm": [round(cs0, 3), round(cs1, 3)], "z_mm": [round(split_z, 3), round(z1, 3)]}
                 )
 
-    # Guarantee EVERY concave vertical corner on Upper CNC Armor has R >= 1.6 mm!
+    # Guarantee EVERY concave vertical corner on Upper CNC Armor has R >= 1.6 mm BEFORE cutting
+    # 3+2 closed side-milled ports (so vertical wall/boss fillets stay undisturbed).
     top_solid = _fillet_concave_vertical_edges(top_solid, min_r)
 
+    # --- 2b. 3+2-AXIS CLOSED SIDE-MILLED CONFORMAL PORTS (MacBook-grade Stadium & Rounded Trapezoid) ---
+    outer_chamfer_applied_ports: list[str] = []
+    side_milled_records: list[dict[str, Any]] = []
+    for smp in side_milled_ports:
+        sdir = smp["direction"]
+        if sdir == "south":
+            w_lo, w_hi, w_out = out_y0 - 2.0, in_y0 + 0.35, out_y0
+        elif sdir == "north":
+            w_lo, w_hi, w_out = in_y1 - 0.35, out_y1 + 2.0, out_y1
+        elif sdir == "west":
+            w_lo, w_hi, w_out = out_x0 - 2.0, in_x0 + 0.35, out_x0
+        else:
+            w_lo, w_hi, w_out = in_x1 - 0.35, out_x1 + 2.0, out_x1
+
+        cutter = make_filleted_port_profile_solid(
+            direction=sdir,
+            wall_lo=w_lo,
+            wall_hi=w_hi,
+            profile=smp["profile"],
+            clearance_mm=smp["clearance_mm"],
+            z_floor_min_mm=bt + 0.02,
+            corner_fillet_mm=side_port_fillet_r,
+        )
+        top_solid = top_solid.cut(cutter)
+        rec = {
+            "port_id": smp["port_id"],
+            "direction": sdir,
+            "shape": smp["shape"],
+            "machining": "3+2_side_milled",
+            "corner_fillet_mm": side_port_fillet_r if smp["shape"] == "trapezoid" else round(min(float(smp["profile"].get("corner_radius_mm", 1.302)) + smp["clearance_mm"] * 0.5, (smp["z1"] - smp["z0"]) * 0.49), 3),
+            "opening_s": [round(smp["s0"], 3), round(smp["s1"], 3)],
+            "opening_z": [round(smp["z0"], 3), round(smp["z1"], 3)],
+        }
+        port_records.append(rec)
+        side_milled_records.append(rec)
+
+    # Optionally apply crisp 0.25 mm x 45° CNC outer highlight chamfer on side-milled mouths
+    top_solid_pre_chamfer = top_solid
+    if side_milled_ports and side_port_chamfer_mm > 0.02:
+        cand_solid = top_solid
+        all_chamfered = True
+        for smp in side_milled_ports:
+            sdir = smp["direction"]
+            w_out = out_y0 if sdir == "south" else (out_y1 if sdir == "north" else (out_x0 if sdir == "west" else out_x1))
+            cand_solid, ok_ch = _chamfer_side_port_outer_mouth(
+                cand_solid, sdir, w_out, smp["s0"], smp["s1"], smp["z0"], smp["z1"], side_port_chamfer_mm
+            )
+            if ok_ch:
+                outer_chamfer_applied_ports.append(smp["port_id"])
+            else:
+                all_chamfered = False
+        if all_chamfered and outer_chamfer_applied_ports:
+            top_solid = cand_solid
+        else:
+            outer_chamfer_applied_ports.clear()
+
     # --- 3. LOWER CNC ALUMINUM BASEPLATE (6061-T6) ---
-    # Milled from +Z setup: outer perimeter rim rises from out_z0 (-5.5) up to bot_rim_z (1.25),
-    # giving >= 0.40 mm clearance under all top-side connectors while enclosing PCB bottom cleanly!
+    # Milled from +Z setup: clean flat baseplate (Z=0.00 mm when 3+2 unibody top armor is active,
+    # or Z=1.58 mm in pure 3-axis mode). When 3+2 mode has non-side-milled open-bottom shielded_io
+    # walls (e.g. East RJ45/USB-A), raise an integral 1.58 mm sill lip on bot_solid while relieving
+    # top_solid to 1.63 mm -> conceals FR4 PCB edge on all walls with 0.000 mm³ self-interference!
     bot_outer = make_rounded_box(out_x0, out_x1, out_y0, out_y1, out_z0, bot_rim_z, r_out)
     bot_cavity = make_rounded_box(in_x0, in_x1, in_y0, in_y1, in_z0, bot_rim_z + 1.0, cavity_r_in)
     bot_solid = bot_outer.cut(bot_cavity)
+
+    if has_side_milling:
+        sill_top_z = round(bt - 0.02, 3)  # 1.58 mm conceals FR4 edge while clearing z >= 1.65 mm shells
+        sill_relief_z = round(sill_top_z + 0.05, 3)  # 1.63 mm on top_solid (0.05 mm vertical seam gap)
+        sill_seam_s = 0.15
+        for side, spans in open_bottom_shielded_by_dir.items():
+            if not spans or side in side_milled_walls:
+                continue
+            lim_lo = (in_y0 + r_in + 0.2) if side in ("east", "west") else (in_x0 + r_in + 0.2)
+            lim_hi = (in_y1 - r_in - 0.2) if side in ("east", "west") else (in_x1 - r_in - 0.2)
+            bay_lo = max(lim_lo, min(a for a, _ in spans))
+            bay_hi = min(lim_hi, max(b for _, b in spans))
+            if bay_hi - bay_lo < 2.0:
+                continue
+            if side == "east":
+                sill_box = make_box(in_x1, out_x1, bay_lo, bay_hi, bot_rim_z - 0.5, sill_top_z)
+                top_rel = make_box(in_x1 - 1.0, out_x1 + 2.0, bay_lo - sill_seam_s, bay_hi + sill_seam_s, split_z - 1.0, sill_relief_z)
+            elif side == "west":
+                sill_box = make_box(out_x0, in_x0, bay_lo, bay_hi, bot_rim_z - 0.5, sill_top_z)
+                top_rel = make_box(out_x0 - 2.0, in_x0 + 1.0, bay_lo - sill_seam_s, bay_hi + sill_seam_s, split_z - 1.0, sill_relief_z)
+            elif side == "south":
+                sill_box = make_box(bay_lo, bay_hi, out_y0, in_y0, bot_rim_z - 0.5, sill_top_z)
+                top_rel = make_box(bay_lo - sill_seam_s, bay_hi + sill_seam_s, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, sill_relief_z)
+            else:
+                sill_box = make_box(bay_lo, bay_hi, in_y1, out_y1, bot_rim_z - 0.5, sill_top_z)
+                top_rel = make_box(bay_lo - sill_seam_s, bay_hi + sill_seam_s, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, sill_relief_z)
+            bot_solid = bot_solid.fuse(sill_box)
+            top_solid = top_solid.cut(top_rel)
+            top_solid_pre_chamfer = top_solid_pre_chamfer.cut(top_rel)
 
     # 4x integral CNC mounting standoffs (clean cylindrical pillars rising from floor to -seat_gap)
     bot_boss_r = float(mnt.get("bottom_boss_od_mm", 5.6)) / 2.0
@@ -672,12 +868,22 @@ def build_cnc_enclosure(
         top_solid = _fillet_concave_vertical_edges(top_solid, min_r)
         bot_solid = _fillet_concave_vertical_edges(bot_solid, min_r)
 
-    # --- 4. REAL 3-AXIS CNC DFM AUDIT ---
-    policy = ir.get("dfm_policy") or {}
+    # --- 4. REAL CNC DFM AUDIT (3-Axis or 3+2 Multi-Setup) ---
     dfm_top = audit_cnc_shape(top_solid, part_name="cnc_top_armor", policy=policy)
-    dfm_bot = audit_cnc_shape(bot_solid, part_name="cnc_bottom_base", policy=policy)
+    outer_chamfer_enabled = bool(outer_chamfer_applied_ports)
+    # Only retain the outer decorative highlight chamfer if ALL DFM checks pass 100%; otherwise fall back cleanly
+    if outer_chamfer_enabled and not dfm_top["passed"]:
+        top_solid = top_solid_pre_chamfer
+        outer_chamfer_enabled = False
+        outer_chamfer_applied_ports.clear()
+        dfm_top = audit_cnc_shape(top_solid, part_name="cnc_top_armor", policy=policy)
+
+    # Lower baseplate is always pure 2-setup (+Z/-Z) 3-axis milled (no side-milled ports on baseplate)
+    bot_policy = {**policy, "machining_setups": ["+z", "-z"]}
+    dfm_bot = audit_cnc_shape(bot_solid, part_name="cnc_bottom_base", policy=bot_policy)
     dfm_combined = {
         "process": "cnc_3axis",
+        "machining_setups": machining_setups,
         "passed": bool(dfm_top["passed"] and dfm_bot["passed"]),
         "parts": {
             "cnc_top_armor": dfm_top,
@@ -749,6 +955,10 @@ def build_cnc_enclosure(
             "top_bbox_mm": solid_bbox_mm(top_solid),
             "bottom_bbox_mm": solid_bbox_mm(bot_solid),
             "heatsink_fin_channels": fin_count,
+            "machining_setups": machining_setups,
+            "side_milled_ports": side_milled_records,
+            "outer_chamfer_enabled": outer_chamfer_enabled,
+            "outer_chamfer_mm": side_port_chamfer_mm if outer_chamfer_enabled else 0.0,
             "thermal_bosses": thermal_records,
             "rf_windows": rf_records,
             "flush_bezel_pockets": bezel_records,

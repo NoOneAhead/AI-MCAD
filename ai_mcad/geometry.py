@@ -212,6 +212,115 @@ def make_port_profile_solid(
     return solids[0]
 
 
+def make_filleted_port_profile_solid(
+    direction: str,
+    wall_lo: float,
+    wall_hi: float,
+    profile: dict[str, Any],
+    clearance_mm: float,
+    z_floor_min_mm: float | None = None,
+    corner_fillet_mm: float = 0.45,
+) -> cq.Solid:
+    """Create a CNC side-milling port cutter solid with true analytical OCCT cylindrical fillets.
+
+    Unlike polyline approximations, this constructs true ``GeomAbs_Cylinder`` + ``GeomAbs_Plane``
+    tangent faces so ``CNC-05`` verifies exact internal fillet radii (``R >= 0.40 mm``) with zero
+    faceted sharp concave edges:
+    - ``stadium`` (USB-C): smooth analytical rounded-stadium ends (``R >= 1.50 mm``)
+    - ``trapezoid`` (Micro-HDMI / HDMI): 6-edge 45° bottom-chamfered trapezoid with all 6 lengthwise
+      internal corners filleted to ``R = corner_fillet_mm`` (default ``0.45 mm``)
+    - ``rect``: analytical rounded rectangle with ``R = corner_fillet_mm``
+    """
+    depth = float(wall_hi) - float(wall_lo)
+    if depth <= 1e-6:
+        raise ValueError(f"Degenerate filleted port profile depth: {depth}")
+
+    shape = str(profile.get("shape", "rect"))
+    s_lo = float(profile["s_min_mm"]) - float(clearance_mm)
+    s_hi = float(profile["s_max_mm"]) + float(clearance_mm)
+    z_bot_drop = min(float(clearance_mm), 0.14) if (z_floor_min_mm is not None and clearance_mm >= 0.0) else float(clearance_mm)
+    z_lo = float(profile["z_min_mm"]) - z_bot_drop
+    if z_floor_min_mm is not None:
+        z_lo = max(float(z_floor_min_mm), z_lo)
+    z_hi = float(profile["z_max_mm"]) + float(clearance_mm)
+    w, h = s_hi - s_lo, z_hi - z_lo
+    cs, cz = 0.5 * (s_lo + s_hi), 0.5 * (z_lo + z_hi)
+
+    if shape == "stadium":
+        r_base = float(profile.get("corner_radius_mm", h * 0.42))
+        r = min(max(r_base + float(clearance_mm) * 0.5, float(corner_fillet_mm)), h * 0.49, w * 0.49)
+        if direction in ("south", "north"):
+            wp = (
+                cq.Workplane("XZ")
+                .workplane(offset=-float(wall_hi))
+                .center(cs, cz)
+                .sketch()
+                .rect(w, h)
+                .vertices()
+                .fillet(r)
+                .finalize()
+                .extrude(depth)
+            )
+        elif direction in ("west", "east"):
+            wp = (
+                cq.Workplane("YZ")
+                .workplane(offset=float(wall_lo))
+                .center(cs, cz)
+                .sketch()
+                .rect(w, h)
+                .vertices()
+                .fillet(r)
+                .finalize()
+                .extrude(depth)
+            )
+        else:
+            raise ValueError(f"Unsupported side direction: {direction!r}")
+        return wp.solids().val()
+
+    if shape == "trapezoid":
+        poly = make_port_profile_polygon_2d(profile, clearance_mm, z_floor_min_mm=z_floor_min_mm, mode="exact")
+        raw_prism = make_port_profile_solid(direction, wall_lo, wall_hi, poly)
+        r = min(float(corner_fillet_mm), w * 0.18, h * 0.22)
+        if r <= 1e-4:
+            return raw_prism
+        axis_sel = "|Y" if direction in ("south", "north") else "|X"
+        filleted = cq.Workplane(obj=raw_prism).edges(axis_sel).fillet(r).solids().val()
+        return filleted
+
+    # Default "rect" with analytical corner fillets
+    r = min(float(corner_fillet_mm), h * 0.45, w * 0.45)
+    if r <= 1e-4:
+        poly = make_port_profile_polygon_2d(profile, clearance_mm, z_floor_min_mm=z_floor_min_mm, mode="exact")
+        return make_port_profile_solid(direction, wall_lo, wall_hi, poly)
+    if direction in ("south", "north"):
+        wp = (
+            cq.Workplane("XZ")
+            .workplane(offset=-float(wall_hi))
+            .center(cs, cz)
+            .sketch()
+            .rect(w, h)
+            .vertices()
+            .fillet(r)
+            .finalize()
+            .extrude(depth)
+        )
+    elif direction in ("west", "east"):
+        wp = (
+            cq.Workplane("YZ")
+            .workplane(offset=float(wall_lo))
+            .center(cs, cz)
+            .sketch()
+            .rect(w, h)
+            .vertices()
+            .fillet(r)
+            .finalize()
+            .extrude(depth)
+        )
+    else:
+        raise ValueError(f"Unsupported side direction: {direction!r}")
+    return wp.solids().val()
+
+
 def solid_volume_mm3(shape: cq.Shape) -> float:
     props = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape.wrapped, props)
