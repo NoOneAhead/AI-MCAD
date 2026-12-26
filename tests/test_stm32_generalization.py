@@ -13,21 +13,12 @@ from pathlib import Path
 import pytest
 
 from ai_mcad.assembly_verify import verify_assembly
-from ai_mcad.contract import extract_mechanical_contract
 from ai_mcad.ir import propose_enclosure_ir
 from ai_mcad.processes.cnc import build_cnc_enclosure
 from ai_mcad.processes.print3d import build_print3d_enclosure
 from ai_mcad.processes.sheet_metal import build_sheet_metal_enclosure
 
-STM32_DESIGN = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L\design.json")
 EXPECTED_STM32_SHA256 = "eca5167dd7bb239e2a4f296f3796159b3863ca33a6f1893035a5cd6ac714768c"
-
-
-@pytest.fixture(scope="module")
-def stm32_contract():
-    if not STM32_DESIGN.exists():
-        pytest.skip(f"Upstream STM32 design.json not present: {STM32_DESIGN}")
-    return extract_mechanical_contract(STM32_DESIGN)
 
 
 def test_stm32_contract_extraction_generalizes(stm32_contract):

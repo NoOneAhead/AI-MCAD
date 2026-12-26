@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from . import __version__
 from .assembly_verify import verify_assembly
 from .contract import extract_mechanical_contract, load_contract
 from .ir import VALID_PROCESSES, load_ir, propose_enclosure_ir, save_ir
@@ -27,6 +28,7 @@ def _builder(proc: str):
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ai-mcad", description="AI-native 2D/3D Mechanical CAD & DFM Kernel")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ext = sub.add_parser("extract", help="Extract SHA256-sealed mechanical_contract.json from AI-EDA design.json")
@@ -77,8 +79,11 @@ def main() -> None:
             save_ir(ir, out / subname / "design_ir.json")
             res = _builder(pk)(c, ir, out / subname)
             ver = verify_assembly(c, res["solids"], ir=ir, output_path=out / subname / "assembly_verification.json")
+            display_title = title
+            if pk == "cnc_3axis" and len((ir.get("dfm_policy") or {}).get("machining_setups") or []) > 2:
+                display_title = "CNC Aluminum (3+2 Axis, 6061-T6)"
             bundles[pk] = {
-                "title": title,
+                "title": display_title,
                 "material": (ir.get("material") or {}).get("name", ""),
                 "solids": res["solids"],
                 "metrics": res["metrics"],

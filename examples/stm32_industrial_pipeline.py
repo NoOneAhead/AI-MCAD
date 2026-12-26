@@ -8,7 +8,9 @@ drawing exporter, and offline WebGL PBR viewer — with ZERO board-specific rule
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -25,10 +27,17 @@ from ai_mcad.processes.sheet_metal import build_sheet_metal_enclosure
 from ai_mcad.viewer import build_webgl_viewer
 
 
+def default_design_path() -> Path:
+    aieda_root = Path(os.environ["AIEDA_ROOT"]) if os.environ.get("AIEDA_ROOT") else (ROOT.parent / "AI-EDA")
+    return aieda_root / "build" / "stm32-industrial-can-rs485-usbc-4L" / "design.json"
+
+
 def run_stm32_industrial_benchmark(
-    design_path: Path = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L\design.json"),
+    design_path: Path | None = None,
     build_dir: Path = ROOT / "build" / "stm32-industrial-can-rs485-usbc-4L",
 ) -> dict:
+    design_path = Path(design_path) if design_path is not None else default_design_path()
+    build_dir = Path(build_dir)
     build_dir.mkdir(parents=True, exist_ok=True)
     contract_path = build_dir / "mechanical_contract.json"
     contract = extract_mechanical_contract(design_path, contract_path)
@@ -124,5 +133,13 @@ def run_stm32_industrial_benchmark(
     return summary
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run STM32 Industrial 4L 3-process AI-MCAD benchmark pipeline.")
+    parser.add_argument("--design", type=Path, default=None, help="Path to AI-EDA design.json (default: $AIEDA_ROOT or ../AI-EDA)")
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "build" / "stm32-industrial-can-rs485-usbc-4L", help="Output directory for generated artifacts")
+    args = parser.parse_args()
+    run_stm32_industrial_benchmark(design_path=args.design, build_dir=args.build_dir)
+
+
 if __name__ == "__main__":
-    run_stm32_industrial_benchmark()
+    main()

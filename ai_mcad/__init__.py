@@ -1,3 +1,3 @@
-"""AI-MCAD: AI-native declarative 2D/3D mechanical CAD, DFM, and electromechanical verification."""
+"""AI-MCAD: AI-native declarative 2D/3D mechanical CAD, DFM/DFA, and electromechanical verification."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

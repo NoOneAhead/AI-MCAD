@@ -1,6 +1,6 @@
 """Model Context Protocol (stdio) server for AI-MCAD.
 
-Peer to AI-EDA and OpenHardwareAtlas: exposes declarative 2D/3D mechanical CAD
+Peer to AI-EDA and AI-FW: exposes declarative 2D/3D mechanical CAD
 compilation, real geometric DFM auditing, OpenCASCADE B-Rep interference verification,
 and WebGL PBR viewer generation over standard stdio MCP.
 """

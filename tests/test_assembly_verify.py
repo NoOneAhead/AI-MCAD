@@ -397,14 +397,8 @@ def test_dfa_insertion_rejects_opposing_closed_walls_trapped_pcb_negative():
     assert dfa_direct["shells"][0]["insertable"] is False
 
 
-def test_screw_terminal_tool_access_and_mating_axis_gates(tmp_path):
-    from pathlib import Path
-    from ai_mcad.contract import extract_mechanical_contract
-
-    stm32_design = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L\design.json")
-    if not stm32_design.exists():
-        return
-    contract = extract_mechanical_contract(stm32_design)
+def test_screw_terminal_tool_access_and_mating_axis_gates(stm32_contract):
+    contract = stm32_contract
     ir = propose_enclosure_ir(contract, "fdm_3d_print")
     res = build_print3d_enclosure(contract, ir)
 

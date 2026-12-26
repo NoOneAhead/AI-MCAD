@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -14,15 +15,30 @@ if str(ROOT) not in sys.path:
 
 from ai_mcad.contract import extract_mechanical_contract
 
-RPI5_DESIGN = Path(r"E:\Project\AI-EDA\build\raspberry-pi-5-8L\design.json")
-MONITOR_DESIGN = Path(r"E:\Project\AI-EDA\build\atlas-link\monitor_prototype\package\design.json")
-PILOT_DESIGN = Path(r"E:\Project\AI-EDA\build\atlas-link\pilot-term\package\design.json")
+AIEDA_ROOT = Path(os.environ["AIEDA_ROOT"]) if os.environ.get("AIEDA_ROOT") else (ROOT.parent / "AI-EDA")
+RPI5_DESIGN = AIEDA_ROOT / "build" / "raspberry-pi-5-8L" / "design.json"
+STM32_DESIGN = AIEDA_ROOT / "build" / "stm32-industrial-can-rs485-usbc-4L" / "design.json"
+MONITOR_DESIGN = AIEDA_ROOT / "build" / "atlas-link" / "monitor_prototype" / "package" / "design.json"
+PILOT_DESIGN = AIEDA_ROOT / "build" / "atlas-link" / "pilot-term" / "package" / "design.json"
 
 
 @pytest.fixture(scope="session")
 def rpi5_contract() -> dict:
-    assert RPI5_DESIGN.exists(), f"Missing benchmark board: {RPI5_DESIGN}"
+    if not RPI5_DESIGN.exists():
+        pytest.skip(f"Upstream AI-EDA benchmark board not present: {RPI5_DESIGN} (set AIEDA_ROOT)")
     return extract_mechanical_contract(RPI5_DESIGN)
+
+
+@pytest.fixture(scope="session")
+def stm32_design_path() -> Path:
+    if not STM32_DESIGN.exists():
+        pytest.skip(f"Upstream STM32 design.json not present: {STM32_DESIGN} (set AIEDA_ROOT)")
+    return STM32_DESIGN
+
+
+@pytest.fixture(scope="session")
+def stm32_contract(stm32_design_path: Path) -> dict:
+    return extract_mechanical_contract(stm32_design_path)
 
 
 @pytest.fixture(scope="session")
