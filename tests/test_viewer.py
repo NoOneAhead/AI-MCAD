@@ -108,15 +108,30 @@ def test_format_port_label_and_build_port_labels_generic():
     labels = build_port_labels(synthetic_contract)
     assert len(labels) == len(samples)
     by_id = {x["id"]: x for x in labels}
-    # South port anchor sits on ymin face and offsets outward along -Y
-    assert by_id["J_HDMI0"]["anchor_mm"] == [23.7, -1.05, 3.2]
+    # Side ports pin anchor at top/bottom lip and pull label_anchor significantly along +Z/-Z so connectors stay unobstructed
+    hdmi0_cz = 0.5 * (1.6 + 4.8)
+    assert by_id["J_HDMI0"]["anchor_mm"][0] == 23.7 and by_id["J_HDMI0"]["anchor_mm"][1] == -1.05
     assert by_id["J_HDMI0"]["label_anchor_mm"][1] < by_id["J_HDMI0"]["anchor_mm"][1] - 1.9
-    # West button anchor sits on xmin face and offsets outward along -X
-    assert by_id["SW_PWR"]["anchor_mm"] == [0.55, 17.7, 2.9]
+    assert abs(by_id["J_HDMI0"]["label_anchor_mm"][2] - hdmi0_cz) >= 4.0
+
+    usbc_cz = 0.5 * (1.6 + 4.86)
+    hdmi_std_cz = 0.5 * (1.6 + 7.5)
+    assert by_id["J_USBC"]["anchor_mm"][0] == 12.4 and by_id["J_USBC"]["anchor_mm"][1] == -1.05
+    assert abs(by_id["J_USBC"]["label_anchor_mm"][2] - usbc_cz) >= 4.0
+    # Adjacent South ports sorted by X (J_USBC=12.4, J_HDMI_STD=17.0, J_HDMI0=23.7) alternate UP/DOWN tiers
+    # and stagger close same-tier neighbors so they never overlap or block connector fronts
+    assert (by_id["J_USBC"]["label_anchor_mm"][2] - usbc_cz) * (by_id["J_HDMI_STD"]["label_anchor_mm"][2] - hdmi_std_cz) < 0.0
+    assert (by_id["J_HDMI_STD"]["label_anchor_mm"][2] - hdmi_std_cz) * (by_id["J_HDMI0"]["label_anchor_mm"][2] - hdmi0_cz) < 0.0
+    assert abs(by_id["J_USBC"]["label_anchor_mm"][2] - by_id["J_HDMI0"]["label_anchor_mm"][2]) >= 2.0
+
+    sw_cz = 0.5 * (1.6 + 4.2)
+    assert by_id["SW_PWR"]["anchor_mm"][0] == 0.55 and by_id["SW_PWR"]["anchor_mm"][1] == 17.7
     assert by_id["SW_PWR"]["label_anchor_mm"][0] < by_id["SW_PWR"]["anchor_mm"][0] - 1.9
+    assert abs(by_id["SW_PWR"]["label_anchor_mm"][2] - sw_cz) >= 4.0
+
     # Top DSI anchor sits on zmax face and offsets outward along +Z
     assert by_id["J_DSI1"]["anchor_mm"] == [51.3, 9.2, 4.3]
-    assert by_id["J_DSI1"]["label_anchor_mm"][2] > by_id["J_DSI1"]["anchor_mm"][2] + 1.9
+    assert by_id["J_DSI1"]["label_anchor_mm"][2] > by_id["J_DSI1"]["anchor_mm"][2] + 4.0
 
 
 def test_viewer_embeds_native_aieda_glb_with_pbr_materials(rpi5_contract, tmp_path):
@@ -167,6 +182,13 @@ def test_viewer_embeds_native_aieda_glb_with_pbr_materials(rpi5_contract, tmp_pa
     assert "MIPI-DSI" in label_map["J_DSI1"]["label"]
     assert "MIPI-CSI" in label_map["J_CSI0"]["label"]
     assert "BTN" in label_map["SW_PWR"]["label"] and "west" in label_map["SW_PWR"]["label"]
+
+    # South ports (USB-C / Micro-HDMI0 / Micro-HDMI1) must pull labels vertically clear of openings
+    ports_by_id = {p["id"]: p for p in rpi5_contract["ports"]}
+    for sid in ("J_USBC", "J_HDMI0", "J_HDMI1"):
+        bb = ports_by_id[sid]["bbox_mm"]
+        cz = 0.5 * (bb["zmin"] + bb["zmax"])
+        assert abs(label_map[sid]["label_anchor_mm"][2] - cz) >= 4.0
 
     # Zero external CDN or remote asset fetches (SVG XML namespace URI is a local DOM identifier, not a fetch)
     assert not re.search(r'(?:src|href)\s*=\s*["\']https?://', html, flags=re.IGNORECASE)

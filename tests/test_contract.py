@@ -11,6 +11,7 @@ import pytest
 from ai_mcad.contract import (
     compute_contract_sha256,
     extract_mechanical_contract,
+    extract_port_opening_profile,
     load_contract,
     transform_actuation_axis,
     verify_contract_sha256,
@@ -294,3 +295,51 @@ def test_button_actuation_legacy_fallback_and_ir_guard(tmp_path):
     assert ir_by_id["SW_LEGACY_VERT"]["direction"] == "top"
     assert ir_by_id["SW_BOT_VERT"]["style"] == "cutout"
     assert ir_by_id["SW_BOT_VERT"]["direction"] == "bottom"
+
+
+def test_opening_profile_extraction_generic(rpi5_contract):
+    by_id = {p["id"]: p for p in rpi5_contract["ports"]}
+    usbc_prof = by_id["J_USBC"]["opening_profile"]
+    assert usbc_prof["shape"] == "stadium"
+    assert usbc_prof["width_mm"] == 8.94
+    assert usbc_prof["height_mm"] == 3.1
+    assert usbc_prof["z_min_mm"] == 1.76
+    assert usbc_prof["z_max_mm"] == 4.86
+    assert usbc_prof["corner_radius_mm"] == 1.302
+
+    for hid in ("J_HDMI0", "J_HDMI1"):
+        hprof = by_id[hid]["opening_profile"]
+        assert hprof["shape"] == "trapezoid"
+        assert hprof["width_mm"] == 6.45
+        assert hprof["height_mm"] == 3.05
+        assert hprof["z_min_mm"] == 1.74
+        assert hprof["z_max_mm"] == 4.79
+        assert hprof["chamfer_mm"] == 0.85
+
+    eth_prof = by_id["J_ETH"]["opening_profile"]
+    assert eth_prof["shape"] == "rect"
+    assert eth_prof["z_min_mm"] == 1.65
+
+    # Standard full-size HDMI Type-A (generic, board-agnostic)
+    std_hdmi_part = {
+        "id": "J_HDMI_FULL",
+        "mpn": "HDMI-A-19P-SMD",
+        "bottom": False,
+        "package": {"kind": "HDMI_A_SMD"},
+    }
+    std_bb = {"xmin": 20.0, "xmax": 35.0, "ymin": -1.0, "ymax": 11.0, "zmin": 1.6, "zmax": 7.6}
+    std_prof = extract_port_opening_profile(std_hdmi_part, "shielded_io", "south", std_bb, 1.6)
+    assert std_prof is not None
+    assert std_prof["shape"] == "trapezoid"
+    assert std_prof["width_mm"] == 14.8
+    assert std_prof["height_mm"] == 5.8
+    assert std_prof["chamfer_mm"] == 1.8
+    assert std_prof["z_min_mm"] == 1.74
+
+    # Generic non-USB-C/HDMI side receptacle falls back to rect
+    rj_part = {"id": "J_AUX", "mpn": "CONN-AUX", "bottom": False, "package": {"kind": "CONN_SHIELDED"}}
+    rj_bb = {"xmin": 80.0, "xmax": 86.0, "ymin": 10.0, "ymax": 20.0, "zmin": 1.6, "zmax": 8.0}
+    rj_prof = extract_port_opening_profile(rj_part, "shielded_io", "east", rj_bb, 1.6)
+    assert rj_prof is not None
+    assert rj_prof["shape"] == "rect"
+    assert rj_prof["z_min_mm"] == 1.65

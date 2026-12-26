@@ -61,7 +61,11 @@ def _default_ports_ir(contract: dict[str, Any], process: str) -> list[dict[str, 
         if is_large_top_header:
             clearance = 1.2
         elif cat == "shielded_io":
-            clearance = 0.9 if process == "cnc_3axis" else 0.65
+            prof = p.get("opening_profile") or {}
+            if process == "cnc_3axis":
+                clearance = 0.45 if prof.get("shape") in ("stadium", "trapezoid") else 0.50
+            else:
+                clearance = 0.40
         elif cat == "card_slot":
             clearance = 0.8
 

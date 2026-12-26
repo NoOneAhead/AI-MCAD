@@ -232,9 +232,9 @@ def build_cnc_enclosure(
     xy_clr = float(enc["pcb_xy_clearance_mm"])
     bot_clr = float(enc["bottom_clearance_mm"])
     top_clr = float(enc["top_clearance_mm"])
-    # Lower CNC baseplate rim stops 0.65 mm below PCB top so top-side I/O plugs clear cleanly
-    # and bottom-side card slots stay <= 1.00 mm top gap under the upper armor seam.
-    bot_rim_z = round(bt - 0.65, 3)
+    # Lower CNC baseplate rim rises to bt - 0.02 (1.58 mm) to conceal the FR4 PCB substrate edge
+    # while preserving zero collision with all top-side metallic connector shells (z >= 1.65 mm).
+    bot_rim_z = round(bt - 0.02, 3)
     split_z = round(bot_rim_z + 0.05, 3)
     r_out = float(enc.get("outer_corner_radius_mm", 3.5))
     r_in = float(enc.get("inner_corner_radius_mm", 2.0))
@@ -457,12 +457,22 @@ def build_cnc_enclosure(
             port_records.append({"port_id": pid, "direction": "top", "opening_x": [round(x0, 3), round(x1, 3)], "opening_y": [round(y0, 3), round(y1, 3)]})
 
         elif direction in ("east", "west") and p["side"] == "top":
-            s0, s1 = bb["ymin"] - clr, bb["ymax"] + clr
-            z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
+            prof = p.get("opening_profile")
+            if prof is not None:
+                s0, s1 = float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr
+                z1 = min(in_z1 - 0.2, float(prof["z_max_mm"]) + max(clr, 0.50))
+            else:
+                s0, s1 = bb["ymin"] - clr, bb["ymax"] + clr
+                z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
             side_ports[direction].append((pid, s0, s1, split_z - 1.0, z1))
         elif direction in ("south", "north") and p["side"] == "top":
-            s0, s1 = bb["xmin"] - clr, bb["xmax"] + clr
-            z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
+            prof = p.get("opening_profile")
+            if prof is not None:
+                s0, s1 = float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr
+                z1 = min(in_z1 - 0.2, float(prof["z_max_mm"]) + max(clr, 0.50))
+            else:
+                s0, s1 = bb["xmin"] - clr, bb["xmax"] + clr
+                z1 = min(in_z1 - 0.2, bb["zmax"] + clr)
             side_ports[direction].append((pid, s0, s1, split_z - 1.0, z1))
 
     # Cut roof openings cleanly through roof + heatsink fins with R >= 1.8 mm internal corners!

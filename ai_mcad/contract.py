@@ -400,6 +400,106 @@ def _classify_part(
     return None, None, special_role, None
 
 
+def extract_port_opening_profile(
+    part: dict[str, Any],
+    category: str,
+    direction: str,
+    bbox: dict[str, float],
+    board_t: float,
+) -> dict[str, Any] | None:
+    """Extract the true metallic receptacle opening profile for side-mounted I/O and card-slot ports.
+
+    Board- and refdes-agnostic: derives conformal geometry (``stadium`` for USB-C, ``trapezoid``
+    for Micro-HDMI / standard HDMI, ``rect`` for RJ45 / USB-A / microSD / other side ports) from
+    package semantics, footprint span, and stackup thickness.
+    """
+    if category not in ("shielded_io", "card_slot") or direction not in ("east", "west", "north", "south"):
+        return None
+
+    pid = str(part.get("id", ""))
+    mpn = str(part.get("mpn", ""))
+    pkg = part.get("package") or {}
+    kind = str(pkg.get("kind", ""))
+    combined = f"{pid} {mpn} {kind}"
+    is_bottom = bool(part.get("bottom", False))
+
+    if direction in ("east", "west"):
+        s_lo_raw, s_hi_raw = float(bbox["ymin"]), float(bbox["ymax"])
+    else:
+        s_lo_raw, s_hi_raw = float(bbox["xmin"]), float(bbox["xmax"])
+    span_w = s_hi_raw - s_lo_raw
+    center_s = 0.5 * (s_lo_raw + s_hi_raw)
+    dz = float(bbox["zmax"]) - float(bbox["zmin"])
+
+    if re.search(r"USB.?C|USBC|USB4105|USB4110", combined, re.IGNORECASE):
+        width_mm = _round4(min(span_w, 8.94))
+        height_mm = _round4(min(max(2.85, dz - 0.16), 3.10))
+        if is_bottom:
+            z_max_mm = _round4(-0.16)
+            z_min_mm = _round4(z_max_mm - height_mm)
+        else:
+            z_min_mm = _round4(board_t + 0.16)
+            z_max_mm = _round4(z_min_mm + height_mm)
+        corner_r = _round4(height_mm * 0.42)
+        return {
+            "shape": "stadium",
+            "width_mm": width_mm,
+            "height_mm": height_mm,
+            "center_s_mm": _round4(center_s),
+            "s_min_mm": _round4(center_s - width_mm / 2.0),
+            "s_max_mm": _round4(center_s + width_mm / 2.0),
+            "z_min_mm": z_min_mm,
+            "z_max_mm": z_max_mm,
+            "corner_radius_mm": corner_r,
+        }
+
+    if re.search(r"HDMI", combined, re.IGNORECASE):
+        is_micro = bool(re.search(r"MICRO.?HDMI|HDMI.?D", combined, re.IGNORECASE)) or span_w < 10.0
+        if is_micro:
+            width_mm = _round4(min(span_w, 6.45))
+            height_mm = _round4(max(2.70, min(dz, 3.05)))
+            chamfer_mm = 0.85
+        else:
+            width_mm = _round4(min(span_w, 14.8))
+            height_mm = _round4(max(5.2, min(dz, 5.8)))
+            chamfer_mm = 1.80
+        if is_bottom:
+            z_max_mm = _round4(-0.14)
+            z_min_mm = _round4(z_max_mm - height_mm)
+        else:
+            z_min_mm = _round4(board_t + 0.14)
+            z_max_mm = _round4(z_min_mm + height_mm)
+        return {
+            "shape": "trapezoid",
+            "width_mm": width_mm,
+            "height_mm": height_mm,
+            "center_s_mm": _round4(center_s),
+            "s_min_mm": _round4(center_s - width_mm / 2.0),
+            "s_max_mm": _round4(center_s + width_mm / 2.0),
+            "z_min_mm": z_min_mm,
+            "z_max_mm": z_max_mm,
+            "chamfer_mm": chamfer_mm,
+        }
+
+    # Standard rectangular side receptacle (RJ45, USB-A, microSD, etc.)
+    if not is_bottom and category == "shielded_io":
+        z_min_mm = _round4(max(float(bbox["zmin"]), board_t + 0.05))
+        z_max_mm = _round4(float(bbox["zmax"]))
+    else:
+        z_min_mm = _round4(float(bbox["zmin"]))
+        z_max_mm = _round4(float(bbox["zmax"]))
+    return {
+        "shape": "rect",
+        "width_mm": _round4(span_w),
+        "height_mm": _round4(max(0.1, z_max_mm - z_min_mm)),
+        "center_s_mm": _round4(center_s),
+        "s_min_mm": _round4(s_lo_raw),
+        "s_max_mm": _round4(s_hi_raw),
+        "z_min_mm": z_min_mm,
+        "z_max_mm": z_max_mm,
+    }
+
+
 def _default_port_clearance(category: str) -> float:
     return {
         "shielded_io": 0.8,
@@ -553,6 +653,9 @@ def extract_mechanical_contract(
             if port_cat == "button":
                 port_entry["actuation_axis_local"] = act_axis_local
                 port_entry["actuation_direction"] = access_dir
+            opening_profile = extract_port_opening_profile(pt, port_cat, access_dir, comp_entry["bbox_mm"], board_t)
+            if opening_profile is not None:
+                port_entry["opening_profile"] = opening_profile
             ports.append(port_entry)
 
         # Thermal budget overrides/augments heuristic thermal classification when present

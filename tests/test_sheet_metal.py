@@ -54,6 +54,24 @@ def test_rpi5_sheet_metal_positive_e2e(rpi5_contract, tmp_path):
     texts = [e.dxf.text for e in base_dxf.modelspace() if e.dxftype() == "TEXT"]
     assert any("UP 90.0deg" in t and "K=0.42" in t for t in texts)
 
+    # Verify cover 2D flat pattern & laser DXF contain conformal multi-vertex stadium (USB-C) & trapezoid (Micro-HDMI) holes
+    cover_cutouts = {c["id"]: c for c in res["flat_patterns"]["sheet_metal_cover"]["cutouts"]}
+    usbc_poly = cover_cutouts["J_USBC"]["polygon"]
+    hdmi0_poly = cover_cutouts["J_HDMI0"]["polygon"]
+    hdmi1_poly = cover_cutouts["J_HDMI1"]["polygon"]
+    assert len(list(usbc_poly.exterior.coords)) - 1 >= 12  # smooth multi-segment stadium
+    assert len(list(hdmi0_poly.exterior.coords)) - 1 == 6  # 6-vertex 45° bottom-chamfered trapezoid
+    assert len(list(hdmi1_poly.exterior.coords)) - 1 == 6
+
+    cover_dxf = ezdxf.readfile(res["artifacts"]["cover_flat_dxf"])
+    inner_polys = [
+        e for e in cover_dxf.modelspace()
+        if e.dxf.layer == "CUT_INNER" and e.dxftype() == "LWPOLYLINE"
+    ]
+    vert_counts = [len(list(e.get_points())) for e in inner_polys]
+    assert any(vc >= 12 for vc in vert_counts), f"Missing stadium contour in DXF: {vert_counts}"
+    assert sum(1 for vc in vert_counts if vc == 7) >= 2, f"Missing trapezoid contours in DXF: {vert_counts}"
+
 
 def test_sheet_metal_dfm_rejects_sharp_bend_radius_negative(rpi5_contract):
     ir = propose_enclosure_ir(rpi5_contract, "sheet_metal")

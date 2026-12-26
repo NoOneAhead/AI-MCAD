@@ -26,6 +26,8 @@ from ..geometry import (
     export_step,
     make_box,
     make_cylinder,
+    make_port_profile_polygon_2d,
+    make_port_profile_solid,
     plan_flush_bezel_groups,
     solid_bbox_mm,
     solid_volume_mm3,
@@ -274,15 +276,20 @@ def _build_four_flange_tray(
                 continue
             out_c = owner["out_coord"]
             sgn = owner["sign"]
-            rects = fc.get("rects") or [(fc["s0"], fc["s1"], fc["z0"], fc["z1"])]
-            for rs0, rs1, z0, z1 in rects:
-                if side in ("west", "east"):
-                    x_lo_c, x_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
-                    c3 = make_box(x_lo_c, x_hi_c, rs0, rs1, z0, z1)
-                else:
-                    y_lo_c, y_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
-                    c3 = make_box(rs0, rs1, y_lo_c, y_hi_c, z0, z1)
+            if fc.get("poly_sz"):
+                w_lo, w_hi = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
+                c3 = make_port_profile_solid(side, w_lo, w_hi, fc["poly_sz"])
                 solid = solid.cut(c3)
+            else:
+                rects = fc.get("rects") or [(fc["s0"], fc["s1"], fc["z0"], fc["z1"])]
+                for rs0, rs1, z0, z1 in rects:
+                    if side in ("west", "east"):
+                        x_lo_c, x_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
+                        c3 = make_box(x_lo_c, x_hi_c, rs0, rs1, z0, z1)
+                    else:
+                        y_lo_c, y_hi_c = (out_c - 1.0, out_c + t + 1.0) if sgn < 0 else (out_c - t - 1.0, out_c + 1.0)
+                        c3 = make_box(rs0, rs1, y_lo_c, y_hi_c, z0, z1)
+                    solid = solid.cut(c3)
             cutout_owners.append((side, fc, owner))
 
     # --- 2. EXACT SYNCHRONIZED 1:1 K-FACTOR FLAT PATTERN (2D SHAPELY) ---
@@ -383,8 +390,40 @@ def _build_four_flange_tray(
             )
 
     for side, fc, owner in cutout_owners:
-        rects = fc.get("rects") or [(fc["s0"], fc["s1"], fc["z0"], fc["z1"])]
         tan_c = owner["tangent_coord"]
+        if fc.get("poly_sz"):
+            pts_2d: list[tuple[float, float]] = []
+            is_open = False
+            for s_v, z_v in fc["poly_sz"]:
+                d_raw = (z_v - z_bend_axis) if fold_direction > 0 else (z_bend_axis - z_v)
+                if d_raw >= flat_flange_ext - 0.05:
+                    is_open = True
+                d_clamped = max(0.0, min(flat_flange_ext, d_raw))
+                if side == "west":
+                    pts_2d.append((tan_c - ba - d_clamped, float(s_v)))
+                elif side == "east":
+                    pts_2d.append((tan_c + ba + d_clamped, float(s_v)))
+                elif side == "south":
+                    pts_2d.append((float(s_v), tan_c - ba - d_clamped))
+                else:
+                    pts_2d.append((float(s_v), tan_c + ba + d_clamped))
+            poly = Polygon(pts_2d).buffer(0)
+            if poly.is_empty or poly.area <= 1e-4:
+                continue
+            if is_open:
+                outer_poly = outer_poly.difference(poly.buffer(0.001))
+            flat_cutouts.append(
+                {
+                    "id": fc["id"],
+                    "kind": "poly",
+                    "shape": fc.get("shape", "poly"),
+                    "polygon": poly,
+                    "open_edge_notch": is_open,
+                }
+            )
+            continue
+
+        rects = fc.get("rects") or [(fc["s0"], fc["s1"], fc["z0"], fc["z1"])]
         sub_polys: list[Polygon] = []
         is_open = False
         for rs0, rs1, z0, z1 in rects:
@@ -601,13 +640,15 @@ def build_sheet_metal_enclosure(
 
     # --- Base & Cover shared flush outer bounds (single 1.0 mm wall, SM-03 computed per side!) ---
     base_z_outer = -bot_clr - t
-    # Keep bottom-side card slots tight (<= 1.05 mm top gap under cover seam) while leaving >= 5 mm base flange.
-    base_z_top = min(bt - 0.75, base_z_outer + base_flange_h)
+    # Seat the cover butt-seam at Z=0.00 mm (base top at -0.20 mm, flange >= 7.3 mm >= 5.0 mm SM-02)
+    # so closed laser-cut top-side port holes at z_lo = bt + 0.02 = 1.62 mm preserve >= 1.62 mm >= 1.50 mm
+    # SM-06 edge web while completely concealing the FR4 PCB substrate edge!
+    base_z_top = min(-0.20, base_z_outer + base_flange_h)
     base_flange_h = round(base_z_top - base_z_outer, 3)
 
     cov_z_inner = max_top_z + top_clr
     cov_z_outer = cov_z_inner + t
-    cov_flange_bot = round(base_z_top + 0.2, 3)  # flush butt-seam with 0.2 mm assembly gap -> single 1.0 mm port panel!
+    cov_flange_bot = round(base_z_top + 0.2, 3)  # flush butt-seam at Z=0.00 mm -> single 1.0 mm port panel!
     cov_flange_h = round(cov_z_outer - cov_flange_bot, 3)
 
     # --- Collect Cutouts for Base Tray & Top Cover ---
@@ -669,6 +710,43 @@ def build_sheet_metal_enclosure(
                 raw_side_cov[direction].append((pid, s0, s1, cov_flange_bot - 0.5, bb["zmax"] + 0.5))
             port_records.append({"port_id": pid, "direction": direction, "side": "bottom"})
         elif direction in ("east", "west", "south", "north") and p["side"] == "top":
+            prof = p.get("opening_profile")
+            if prof is not None:
+                poly_sz = make_port_profile_polygon_2d(
+                    prof,
+                    clearance_mm=clr,
+                    z_floor_min_mm=bt + 0.02,
+                    mode="exact",
+                )
+                s0 = min(pt[0] for pt in poly_sz)
+                s1 = max(pt[0] for pt in poly_sz)
+                z0 = min(pt[1] for pt in poly_sz)
+                z1 = min(cov_z_outer - ossb - 3.2, max(pt[1] for pt in poly_sz))
+                # Clamp any top polygon vertices safely below the top bend tangent zone (SM-03)
+                if max(pt[1] for pt in poly_sz) > z1:
+                    poly_sz = [(sx_p, min(sz_p, z1)) for (sx_p, sz_p) in poly_sz]
+                cov_flange_cutouts[direction].append(
+                    {
+                        "id": pid,
+                        "s0": s0,
+                        "s1": s1,
+                        "z0": z0,
+                        "z1": z1,
+                        "poly_sz": poly_sz,
+                        "shape": prof.get("shape", "rect"),
+                    }
+                )
+                port_records.append(
+                    {
+                        "port_id": pid,
+                        "direction": direction,
+                        "shape": prof.get("shape", "rect"),
+                        "opening_s": [round(s0, 3), round(s1, 3)],
+                        "opening_z": [round(z0, 3), round(z1, 3)],
+                    }
+                )
+                continue
+
             s0, s1 = (
                 (bb["ymin"] - clr, bb["ymax"] + clr)
                 if direction in ("east", "west")
@@ -769,7 +847,7 @@ def build_sheet_metal_enclosure(
         trigger_recess_mm=1.0,
         target_recess_mm=0.65,
         min_wall_keep_mm=t + 0.65,
-        side_margin_mm=1.6,
+        side_margin_mm=1.7,
         merge_gap_mm=3.0,
     )
     base_inset_tabs: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}

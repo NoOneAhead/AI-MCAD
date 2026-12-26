@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import cadquery as cq
 import trimesh
+from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.GeomAbs import GeomAbs_Plane
+from OCP.TopAbs import TopAbs_FACE
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS
 
 from ai_mcad.dfm.print3d_dfm import audit_print3d_mesh, audit_print3d_shape
-from ai_mcad.geometry import make_box, shape_to_trimesh
+from ai_mcad.geometry import make_box, shape_to_trimesh, solid_bbox_mm
 from ai_mcad.ir import propose_enclosure_ir
 from ai_mcad.processes.print3d import build_print3d_enclosure
 
@@ -24,7 +29,38 @@ def test_rpi5_print3d_positive_e2e(rpi5_contract, tmp_path):
         assert checks["P3D-01"]["passed"]  # watertight
         assert checks["P3D-02"]["passed"]  # wall >= 1.2 mm
         assert checks["P3D-03"]["passed"]  # overhang <= 45 deg
+        assert checks["P3D-03"]["measured"]["overhang_area_mm2"] == 0.0
         assert checks["P3D-04"]["passed"]  # bridge <= 15 mm
+
+    # Verify conformal south openings conceal PCB substrate edge (z_lo >= board_t) and have 45° beveled faces
+    bt = float(rpi5_contract["board"]["thickness_mm"])
+    p_by_id = {p["port_id"]: p for p in res["ports"]}
+    assert p_by_id["J_USBC"]["shape"] == "stadium"
+    assert p_by_id["J_USBC"]["opening_z"][0] >= bt
+    assert p_by_id["J_HDMI0"]["shape"] == "trapezoid"
+    assert p_by_id["J_HDMI0"]["opening_z"][0] >= bt
+    assert p_by_id["J_HDMI1"]["shape"] == "trapezoid"
+    assert p_by_id["J_HDMI1"]["opening_z"][0] >= bt
+
+    def _count_45deg_south_bevels(solid: cq.Solid) -> int:
+        count = 0
+        exp = TopExp_Explorer(solid.wrapped, TopAbs_FACE)
+        while exp.More():
+            f = TopoDS.Face_s(exp.Current())
+            surf = BRepAdaptor_Surface(f, True)
+            if surf.GetType() == GeomAbs_Plane:
+                d = surf.Plane().Axis().Direction()
+                if abs(d.Y()) < 0.05 and abs(d.X()) > 0.65 and abs(d.Z()) > 0.65 and abs(abs(d.X()) - abs(d.Z())) < 0.05:
+                    fbb = solid_bbox_mm(cq.Shape.cast(f))
+                    if fbb["ymax"] <= 0.0 and 5.0 <= fbb["xmin"] <= 40.0:
+                        count += 1
+            exp.Next()
+        return count
+
+    # Bottom shell has 6 bottom 45° chamfers (2 on USB-C + 2 on HDMI0 + 2 on HDMI1)
+    assert _count_45deg_south_bevels(res["solids"]["bottom_shell"]) >= 6
+    # Top shell has 2 upper 45° chamfers closing the symmetric USB-C stadium octagon
+    assert _count_45deg_south_bevels(res["solids"]["top_shell"]) >= 2
 
     # Verify exported STEP, STL, and 3MF files actually exist and reload cleanly
     for key in ("bottom_step", "top_step", "assembly_step", "bottom_stl", "top_stl", "assembly_3mf"):

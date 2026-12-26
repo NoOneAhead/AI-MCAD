@@ -32,7 +32,13 @@ from OCP.TopAbs import TopAbs_FACE
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS
 
-from .geometry import build_pcb_brep, make_box, solid_bbox_mm
+from .geometry import (
+    build_pcb_brep,
+    make_box,
+    make_port_profile_polygon_2d,
+    make_port_profile_solid,
+    solid_bbox_mm,
+)
 
 RECESS_MIN_MM = -1.5
 RECESS_MAX_MM = 1.2
@@ -139,6 +145,7 @@ def _measure_port_recess_depth_mm(
     direction: str,
     bb: dict[str, float],
     enc_bounds: dict[str, float],
+    profile: dict[str, Any] | None = None,
 ) -> float | None:
     """Measure local panel recess_depth_mm around an external side port using exact OCCT B-Rep raycasts.
 
@@ -147,13 +154,16 @@ def _measure_port_recess_depth_mm(
     Steps radially outward from the port bounding box so stepped outer bezel pocket floors are detected
     directly rather than the farther nominal outer enclosure wall.
     """
+    v0 = float(profile["z_min_mm"]) if profile else float(bb["zmin"])
+    v1 = float(profile["z_max_mm"]) if profile else float(bb["zmax"])
+
     if direction == "east":
         n_out = (1.0, 0.0, 0.0)
         front = float(bb["xmax"])
         ray_start = max(float(enc_bounds["xmax"]), front) + 20.0
         min_valid_coord = front - 4.5
-        u0, u1 = float(bb["ymin"]), float(bb["ymax"])
-        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+        u0 = float(profile["s_min_mm"]) if profile else float(bb["ymin"])
+        u1 = float(profile["s_max_mm"]) if profile else float(bb["ymax"])
 
         def _make_ray(u: float, v: float) -> gp_Lin:
             return gp_Lin(gp_Pnt(ray_start, u, v), gp_Dir(-1.0, 0.0, 0.0))
@@ -163,8 +173,8 @@ def _measure_port_recess_depth_mm(
         front = float(bb["xmin"])
         ray_start = min(float(enc_bounds["xmin"]), front) - 20.0
         min_valid_coord = -front - 4.5
-        u0, u1 = float(bb["ymin"]), float(bb["ymax"])
-        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+        u0 = float(profile["s_min_mm"]) if profile else float(bb["ymin"])
+        u1 = float(profile["s_max_mm"]) if profile else float(bb["ymax"])
 
         def _make_ray(u: float, v: float) -> gp_Lin:
             return gp_Lin(gp_Pnt(ray_start, u, v), gp_Dir(1.0, 0.0, 0.0))
@@ -174,8 +184,8 @@ def _measure_port_recess_depth_mm(
         front = float(bb["ymax"])
         ray_start = max(float(enc_bounds["ymax"]), front) + 20.0
         min_valid_coord = front - 4.5
-        u0, u1 = float(bb["xmin"]), float(bb["xmax"])
-        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+        u0 = float(profile["s_min_mm"]) if profile else float(bb["xmin"])
+        u1 = float(profile["s_max_mm"]) if profile else float(bb["xmax"])
 
         def _make_ray(u: float, v: float) -> gp_Lin:
             return gp_Lin(gp_Pnt(u, ray_start, v), gp_Dir(0.0, -1.0, 0.0))
@@ -185,8 +195,8 @@ def _measure_port_recess_depth_mm(
         front = float(bb["ymin"])
         ray_start = min(float(enc_bounds["ymin"]), front) - 20.0
         min_valid_coord = -front - 4.5
-        u0, u1 = float(bb["xmin"]), float(bb["xmax"])
-        v0, v1 = float(bb["zmin"]), float(bb["zmax"])
+        u0 = float(profile["s_min_mm"]) if profile else float(bb["xmin"])
+        u1 = float(profile["s_max_mm"]) if profile else float(bb["xmax"])
 
         def _make_ray(u: float, v: float) -> gp_Lin:
             return gp_Lin(gp_Pnt(u, ray_start, v), gp_Dir(0.0, 1.0, 0.0))
@@ -253,32 +263,35 @@ def _measure_opening_top_gap_mm(
     bb: dict[str, float],
     recess_mm: float | None,
     enc_zmax: float,
+    profile: dict[str, Any] | None = None,
 ) -> float | None:
-    """Measure vertical clearance from port top (bb['zmax']) to through-hole inner ceiling along +Z.
+    """Measure vertical clearance from port top (profile z_max_mm or bb['zmax']) to through-hole inner ceiling along +Z.
 
     Probes at the horizontal center of the port across radial stations just inside the local outer
     panel surface so outer stepped bezel pockets do not mask the sealing through-hole wall.
     """
     if recess_mm is None:
         return None
-    z_mid = 0.5 * (float(bb["zmin"]) + float(bb["zmax"]))
-    z_max_probe = max(enc_zmax, float(bb["zmax"])) + 10.0 - z_mid
+    z_lo_ref = float(profile["z_min_mm"]) if profile else float(bb["zmin"])
+    z_hi_ref = float(profile["z_max_mm"]) if profile else float(bb["zmax"])
+    z_mid = 0.5 * (z_lo_ref + z_hi_ref)
+    z_max_probe = max(enc_zmax, z_hi_ref) + 10.0 - z_mid
     inward_offsets = (0.15, 0.45, 0.75)
 
     if direction == "east":
-        u_mid = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+        u_mid = float(profile["center_s_mm"]) if profile else 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
         panel_x = float(bb["xmax"]) + recess_mm
         probe_pts = [(panel_x - off, u_mid) for off in inward_offsets]
     elif direction == "west":
-        u_mid = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+        u_mid = float(profile["center_s_mm"]) if profile else 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
         panel_x = float(bb["xmin"]) - recess_mm
         probe_pts = [(panel_x + off, u_mid) for off in inward_offsets]
     elif direction == "north":
-        u_mid = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+        u_mid = float(profile["center_s_mm"]) if profile else 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
         panel_y = float(bb["ymax"]) + recess_mm
         probe_pts = [(u_mid, panel_y - off) for off in inward_offsets]
     elif direction == "south":
-        u_mid = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+        u_mid = float(profile["center_s_mm"]) if profile else 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
         panel_y = float(bb["ymin"]) - recess_mm
         probe_pts = [(u_mid, panel_y + off) for off in inward_offsets]
     else:
@@ -307,7 +320,7 @@ def _measure_opening_top_gap_mm(
 
     if best_open_top_z is None:
         return None
-    return round(best_open_top_z - float(bb["zmax"]), 4)
+    return round(best_open_top_z - z_hi_ref, 4)
 
 
 def _measure_button_plunger_face_gap_mm(
@@ -662,9 +675,47 @@ def verify_assembly(
             continue
 
         # Sweep connector mating profile outward past the outer enclosure wall.
-        # Clamp lo/hi with min/max so protruding connectors (e.g. thin sheet metal) never invert box dimensions.
+        # When an exact opening_profile exists (stadium USB-C, trapezoid Micro-HDMI, tight rect),
+        # sweep the true conformal receptacle cross-section (inset by 0.05 mm) instead of the wider PCB footprint.
         ins = 0.05
-        if direction == "east":
+        prof = p.get("opening_profile")
+        board_t = float((contract.get("board") or {}).get("thickness_mm", 1.6))
+        upper_corridor: cq.Shape | None = None
+
+        if prof is not None and direction in _SIDE_DIRECTIONS:
+            poly_corr = make_port_profile_polygon_2d(prof, -ins, z_floor_min_mm=None, mode="exact")
+            if direction == "east":
+                w_lo, w_hi = min(bb["xmax"], enc_xmax), max(bb["xmax"], enc_xmax) + 8.0
+            elif direction == "west":
+                w_lo, w_hi = min(bb["xmin"], enc_xmin) - 8.0, max(bb["xmin"], enc_xmin)
+            elif direction == "south":
+                w_lo, w_hi = min(bb["ymin"], enc_ymin) - 8.0, max(bb["ymin"], enc_ymin)
+            else:
+                w_lo, w_hi = min(bb["ymax"], enc_ymax), max(bb["ymax"], enc_ymax) + 8.0
+            corridor = make_port_profile_solid(direction, w_lo, w_hi, poly_corr)
+            if p.get("side") == "top" and float(prof["z_max_mm"]) > board_t + 0.5:
+                s_lo_u = float(prof["s_min_mm"]) + ins
+                s_hi_u = float(prof["s_max_mm"]) - ins
+                z_lo_u = max(float(prof["z_min_mm"]) + ins, board_t + 0.30)
+                z_hi_u = float(prof["z_max_mm"]) - ins
+                if s_hi_u > s_lo_u + 0.2 and z_hi_u > z_lo_u + 0.2:
+                    if prof.get("shape") in ("stadium", "trapezoid"):
+                        # Keep conformal corners on the upper mating clearance check, deduplicating clamped points
+                        poly_u: list[tuple[float, float]] = []
+                        for sx, sz in poly_corr:
+                            pt = (sx, max(sz, z_lo_u))
+                            if not poly_u or math.hypot(pt[0] - poly_u[-1][0], pt[1] - poly_u[-1][1]) > 1e-4:
+                                poly_u.append(pt)
+                        if len(poly_u) >= 2 and math.hypot(poly_u[0][0] - poly_u[-1][0], poly_u[0][1] - poly_u[-1][1]) <= 1e-4:
+                            poly_u.pop()
+                        if len(poly_u) >= 3 and max(sz for _, sz in poly_u) - min(sz for _, sz in poly_u) > 0.2:
+                            upper_corridor = make_port_profile_solid(direction, w_lo, w_hi, poly_u)
+                    else:
+                        if direction in ("east", "west"):
+                            upper_corridor = make_box(w_lo, w_hi, s_lo_u, s_hi_u, z_lo_u, z_hi_u)
+                        else:
+                            upper_corridor = make_box(s_lo_u, s_hi_u, w_lo, w_hi, z_lo_u, z_hi_u)
+        elif direction == "east":
             corridor = make_box(
                 min(bb["xmax"], enc_xmax),
                 max(bb["xmax"], enc_xmax) + 8.0,
@@ -673,6 +724,15 @@ def verify_assembly(
                 bb["zmin"] + ins,
                 bb["zmax"] - ins,
             )
+            if p.get("side") == "top" and bb["zmax"] > board_t + 0.5:
+                upper_corridor = make_box(
+                    min(bb["xmax"], enc_xmax),
+                    max(bb["xmax"], enc_xmax) + 8.0,
+                    bb["ymin"] + ins,
+                    bb["ymax"] - ins,
+                    max(bb["zmin"] + ins, board_t + 0.30),
+                    bb["zmax"] - ins,
+                )
         elif direction == "west":
             corridor = make_box(
                 min(bb["xmin"], enc_xmin) - 8.0,
@@ -682,6 +742,15 @@ def verify_assembly(
                 bb["zmin"] + ins,
                 bb["zmax"] - ins,
             )
+            if p.get("side") == "top" and bb["zmax"] > board_t + 0.5:
+                upper_corridor = make_box(
+                    min(bb["xmin"], enc_xmin) - 8.0,
+                    max(bb["xmin"], enc_xmin),
+                    bb["ymin"] + ins,
+                    bb["ymax"] - ins,
+                    max(bb["zmin"] + ins, board_t + 0.30),
+                    bb["zmax"] - ins,
+                )
         elif direction == "south":
             corridor = make_box(
                 bb["xmin"] + ins,
@@ -691,6 +760,15 @@ def verify_assembly(
                 bb["zmin"] + ins,
                 bb["zmax"] - ins,
             )
+            if p.get("side") == "top" and bb["zmax"] > board_t + 0.5:
+                upper_corridor = make_box(
+                    bb["xmin"] + ins,
+                    bb["xmax"] - ins,
+                    min(bb["ymin"], enc_ymin) - 8.0,
+                    max(bb["ymin"], enc_ymin),
+                    max(bb["zmin"] + ins, board_t + 0.30),
+                    bb["zmax"] - ins,
+                )
         elif direction == "north":
             corridor = make_box(
                 bb["xmin"] + ins,
@@ -700,6 +778,15 @@ def verify_assembly(
                 bb["zmin"] + ins,
                 bb["zmax"] - ins,
             )
+            if p.get("side") == "top" and bb["zmax"] > board_t + 0.5:
+                upper_corridor = make_box(
+                    bb["xmin"] + ins,
+                    bb["xmax"] - ins,
+                    min(bb["ymax"], enc_ymax),
+                    max(bb["ymax"], enc_ymax) + 8.0,
+                    max(bb["zmin"] + ins, board_t + 0.30),
+                    bb["zmax"] - ins,
+                )
         elif direction == "top":
             # Only verify top access corridor for exposed headers/ribbons (if no IR, check big headers >= 10mm)
             if ir is None and max(bb["xmax"] - bb["xmin"], bb["ymax"] - bb["ymin"]) < 10.0:
@@ -731,20 +818,28 @@ def verify_assembly(
             "measured_clearance_mm": min_clr,
             "corridor_blocked_mm3": round(blocked_vol, 5),
         }
-        port_ok = blocked_vol == 0.0 and min_clr >= 0.15
+        if prof is not None:
+            row["opening_profile_shape"] = prof.get("shape", "rect")
+        if upper_corridor is not None:
+            side_top_clr = min(brep_min_distance_mm(upper_corridor, eshp) for eshp in enclosure_solids.values())
+            port_ok = blocked_vol == 0.0 and min_clr >= 0.05 and side_top_clr >= 0.15
+        else:
+            port_ok = blocked_vol == 0.0 and min_clr >= 0.15
         if is_button:
             row["actuation_direction"] = actuation_direction
             row["actuation_axis_matched"] = actuation_axis_matched
             row["plunger_face_gap_mm"] = None
             port_ok = port_ok and bool(actuation_axis_matched)
         if p.get("category") in ("shielded_io", "card_slot") and direction in ("east", "west", "south", "north"):
-            recess_mm = _measure_port_recess_depth_mm(enc_intersectors, direction, bb, enc_bounds)
+            recess_mm = _measure_port_recess_depth_mm(enc_intersectors, direction, bb, enc_bounds, profile=prof)
             recess_ok = recess_mm is not None and RECESS_MIN_MM <= recess_mm <= RECESS_MAX_MM
             row["recess_depth_mm"] = recess_mm
             row["recess_passed"] = recess_ok
             port_ok = port_ok and recess_ok
             if p.get("category") == "shielded_io":
-                top_gap_mm = _measure_opening_top_gap_mm(enc_intersectors, direction, bb, recess_mm, enc_zmax)
+                top_gap_mm = _measure_opening_top_gap_mm(
+                    enc_intersectors, direction, bb, recess_mm, enc_zmax, profile=prof
+                )
                 top_gap_ok = (
                     top_gap_mm is not None
                     and OPENING_TOP_GAP_MIN_MM <= top_gap_mm <= OPENING_TOP_GAP_MAX_MM

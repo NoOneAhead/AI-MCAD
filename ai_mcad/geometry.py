@@ -72,6 +72,146 @@ def make_cylinder(x: float, y: float, zmin: float, zmax: float, radius: float) -
     return cq.Solid.makeCylinder(radius, dz, cq.Vector(x, y, zmin), cq.Vector(0, 0, 1))
 
 
+def make_port_profile_polygon_2d(
+    profile: dict[str, Any],
+    clearance_mm: float,
+    z_floor_min_mm: float | None = None,
+    mode: str = "exact",
+) -> list[tuple[float, float]]:
+    """Build a closed CCW 2D ``(s, z)`` polygon for a side-wall port opening or mating corridor.
+
+    Parameters
+    ----------
+    profile:
+        Contract ``opening_profile`` dict (``shape`` in ``"rect" | "trapezoid" | "stadium"``).
+    clearance_mm:
+        Outward clearance expansion (positive for enclosure cutouts, negative for inset corridors,
+        ``0.0`` for exact metallic receptacle geometry).
+    z_floor_min_mm:
+        Optional minimum Z clamp for bottom edge (e.g. ``board_t + 0.02`` to conceal PCB substrate edge).
+    mode:
+        ``"exact"`` (smooth semicircular stadium / exact trapezoid for laser sheet-metal & B-Rep checks)
+        or ``"print3d_45deg"`` (symmetric 45°-chamfered octagon stadium for zero-overhang FDM printing).
+    """
+    shape = str(profile.get("shape", "rect"))
+    s_lo = float(profile["s_min_mm"]) - float(clearance_mm)
+    s_hi = float(profile["s_max_mm"]) + float(clearance_mm)
+    if clearance_mm >= 0.0:
+        z_bot_drop = min(float(clearance_mm), 0.14) if z_floor_min_mm is not None else float(clearance_mm)
+        z_lo = float(profile["z_min_mm"]) - z_bot_drop
+        if z_floor_min_mm is not None:
+            z_lo = max(float(z_floor_min_mm), z_lo)
+    else:
+        z_lo = float(profile["z_min_mm"]) - float(clearance_mm)
+    z_hi = float(profile["z_max_mm"]) + float(clearance_mm)
+
+    w = s_hi - s_lo
+    h = z_hi - z_lo
+    if w <= 1e-4 or h <= 1e-4:
+        raise ValueError(f"Degenerate port profile polygon: w={w}, h={h}")
+
+    if shape == "trapezoid":
+        ch = float(profile.get("chamfer_mm", 0.85))
+        if clearance_mm < 0.0:
+            ch = max(0.05, ch + float(clearance_mm) * 0.4)
+        ch = min(ch, w * 0.34, h * 0.48)
+        return [
+            (round(s_lo + ch, 4), round(z_lo, 4)),
+            (round(s_hi - ch, 4), round(z_lo, 4)),
+            (round(s_hi, 4), round(z_lo + ch, 4)),
+            (round(s_hi, 4), round(z_hi, 4)),
+            (round(s_lo, 4), round(z_hi, 4)),
+            (round(s_lo, 4), round(z_lo + ch, 4)),
+        ]
+
+    if shape == "stadium":
+        r_base = float(profile.get("corner_radius_mm", h * 0.42))
+        if mode == "print3d_45deg":
+            ch = min(r_base * 0.82, h * 0.38, w * 0.32)
+            return [
+                (round(s_lo + ch, 4), round(z_lo, 4)),
+                (round(s_hi - ch, 4), round(z_lo, 4)),
+                (round(s_hi, 4), round(z_lo + ch, 4)),
+                (round(s_hi, 4), round(z_hi - ch, 4)),
+                (round(s_hi - ch, 4), round(z_hi, 4)),
+                (round(s_lo + ch, 4), round(z_hi, 4)),
+                (round(s_lo, 4), round(z_hi - ch, 4)),
+                (round(s_lo, 4), round(z_lo + ch, 4)),
+            ]
+
+        r = r_base + (float(clearance_mm) * 0.5 if clearance_mm >= 0.0 else float(clearance_mm))
+        r = max(0.08, min(r, h * 0.49, w * 0.49))
+        # Smooth multi-segment rounded stadium (6 segments per 90° corner -> 12 per semicircular end)
+        n_seg = 6
+        pts: list[tuple[float, float]] = []
+        corners = (
+            (s_hi - r, z_lo + r, -math.pi / 2.0, 0.0),          # bottom-right
+            (s_hi - r, z_hi - r, 0.0, math.pi / 2.0),           # top-right
+            (s_lo + r, z_hi - r, math.pi / 2.0, math.pi),       # top-left
+            (s_lo + r, z_lo + r, math.pi, 1.5 * math.pi),       # bottom-left
+        )
+        for cx_c, cz_c, a0, a1 in corners:
+            for k in range(n_seg + 1):
+                ang = a0 + (a1 - a0) * (k / n_seg)
+                pt = (round(cx_c + r * math.cos(ang), 4), round(cz_c + r * math.sin(ang), 4))
+                if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) > 1e-4:
+                    pts.append(pt)
+        if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-4:
+            pts.pop()
+        return pts
+
+    # Default "rect"
+    return [
+        (round(s_lo, 4), round(z_lo, 4)),
+        (round(s_hi, 4), round(z_lo, 4)),
+        (round(s_hi, 4), round(z_hi, 4)),
+        (round(s_lo, 4), round(z_hi, 4)),
+    ]
+
+
+def make_port_profile_solid(
+    direction: str,
+    wall_lo: float,
+    wall_hi: float,
+    poly_sz: list[tuple[float, float]],
+) -> cq.Solid:
+    """Extrude a closed 2D ``(s, z)`` port profile across ``[wall_lo, wall_hi]`` along the wall normal.
+
+    For ``south`` / ``north`` walls: ``s`` is world X, extrusion runs along world Y from ``wall_lo`` to ``wall_hi``.
+    For ``west`` / ``east`` walls: ``s`` is world Y, extrusion runs along world X from ``wall_lo`` to ``wall_hi``.
+    """
+    depth = float(wall_hi) - float(wall_lo)
+    if depth <= 1e-6 or len(poly_sz) < 3:
+        raise ValueError(f"Degenerate port profile solid: depth={depth}, verts={len(poly_sz)}")
+
+    if direction in ("south", "north"):
+        # Workplane("XZ") normal points along -Y, so offset=-wall_hi places sketch at Y=wall_hi
+        # and extrude(depth) sweeps from Y=wall_hi to Y=wall_lo (exact world Y in [wall_lo, wall_hi]).
+        wp = (
+            cq.Workplane("XZ")
+            .workplane(offset=-float(wall_hi))
+            .polyline([(float(s), float(z)) for (s, z) in poly_sz])
+            .close()
+            .extrude(depth)
+        )
+    elif direction in ("west", "east"):
+        # Workplane("YZ") normal points along +X, so offset=wall_lo sweeps X in [wall_lo, wall_hi].
+        wp = (
+            cq.Workplane("YZ")
+            .workplane(offset=float(wall_lo))
+            .polyline([(float(s), float(z)) for (s, z) in poly_sz])
+            .close()
+            .extrude(depth)
+        )
+    else:
+        raise ValueError(f"make_port_profile_solid requires side direction, got {direction!r}")
+
+    solids = wp.solids().vals()
+    if len(solids) != 1:
+        raise RuntimeError(f"Expected 1 solid from make_port_profile_solid, got {len(solids)}")
+    return solids[0]
+
+
 def solid_volume_mm3(shape: cq.Shape) -> float:
     props = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape.wrapped, props)
@@ -145,10 +285,48 @@ def build_pcb_brep(contract: dict[str, Any]) -> dict[str, Any]:
         pcb_wp = pcb_wp.cut(cq.Workplane(obj=hole_cyl))
     substrate_solid = pcb_wp.solids().val()
 
+    port_by_id = {p["id"]: p for p in contract.get("ports", [])}
     component_solids: dict[str, cq.Solid] = {}
     for comp in contract.get("components", []):
+        cid = comp["id"]
         bb = comp["bbox_mm"]
-        component_solids[comp["id"]] = make_box(
+        port = port_by_id.get(cid)
+        prof = (port or {}).get("opening_profile")
+        pdir = (port or {}).get("direction")
+
+        # For side connectors protruding past the board edge with a known opening_profile,
+        # keep the conservative full footprint box strictly on-board (protecting solder legs/tabs)
+        # while modeling the protruding metallic receptacle snout with its exact profile shape.
+        if prof and pdir in ("east", "west", "south", "north"):
+            snout_solid: cq.Solid | None = None
+            body_solid: cq.Solid | None = None
+            poly = make_port_profile_polygon_2d(prof, clearance_mm=0.0, z_floor_min_mm=None, mode="exact")
+            if pdir == "south" and bb["ymin"] < -1e-4:
+                snout_hi = min(0.0, bb["ymax"])
+                snout_solid = make_port_profile_solid("south", bb["ymin"], snout_hi + 0.05, poly)
+                if bb["ymax"] > 1e-4:
+                    body_solid = make_box(bb["xmin"], bb["xmax"], 0.0, bb["ymax"], bb["zmin"], bb["zmax"])
+            elif pdir == "north" and bb["ymax"] > bh + 1e-4:
+                snout_lo = max(bh, bb["ymin"])
+                snout_solid = make_port_profile_solid("north", snout_lo - 0.05, bb["ymax"], poly)
+                if bb["ymin"] < bh - 1e-4:
+                    body_solid = make_box(bb["xmin"], bb["xmax"], bb["ymin"], bh, bb["zmin"], bb["zmax"])
+            elif pdir == "east" and bb["xmax"] > bw + 1e-4:
+                snout_lo = max(bw, bb["xmin"])
+                snout_solid = make_port_profile_solid("east", snout_lo - 0.05, bb["xmax"], poly)
+                if bb["xmin"] < bw - 1e-4:
+                    body_solid = make_box(bb["xmin"], bw, bb["ymin"], bb["ymax"], bb["zmin"], bb["zmax"])
+            elif pdir == "west" and bb["xmin"] < -1e-4:
+                snout_hi = min(0.0, bb["xmax"])
+                snout_solid = make_port_profile_solid("west", bb["xmin"], snout_hi + 0.05, poly)
+                if bb["xmax"] > 1e-4:
+                    body_solid = make_box(0.0, bb["xmax"], bb["ymin"], bb["ymax"], bb["zmin"], bb["zmax"])
+
+            if snout_solid is not None:
+                component_solids[cid] = body_solid.fuse(snout_solid) if body_solid is not None else snout_solid
+                continue
+
+        component_solids[cid] = make_box(
             bb["xmin"], bb["xmax"], bb["ymin"], bb["ymax"], bb["zmin"], bb["zmax"]
         )
 
@@ -194,20 +372,37 @@ def plan_flush_bezel_groups(
             continue
 
         bb = p["bbox_mm"]
+        prof = p.get("opening_profile")
         clr = float(pir.get("clearance_mm", 0.8))
         sign = 1.0 if direction in ("east", "north") else -1.0
         if direction == "east":
             front = float(bb["xmax"])
-            s0, s1 = float(bb["ymin"]) - clr, float(bb["ymax"]) + clr
+            s0, s1 = (
+                (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
+                if prof
+                else (float(bb["ymin"]) - clr, float(bb["ymax"]) + clr)
+            )
         elif direction == "west":
             front = float(bb["xmin"])
-            s0, s1 = float(bb["ymin"]) - clr, float(bb["ymax"]) + clr
+            s0, s1 = (
+                (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
+                if prof
+                else (float(bb["ymin"]) - clr, float(bb["ymax"]) + clr)
+            )
         elif direction == "north":
             front = float(bb["ymax"])
-            s0, s1 = float(bb["xmin"]) - clr, float(bb["xmax"]) + clr
+            s0, s1 = (
+                (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
+                if prof
+                else (float(bb["xmin"]) - clr, float(bb["xmax"]) + clr)
+            )
         else:
             front = float(bb["ymin"])
-            s0, s1 = float(bb["xmin"]) - clr, float(bb["xmax"]) + clr
+            s0, s1 = (
+                (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
+                if prof
+                else (float(bb["xmin"]) - clr, float(bb["xmax"]) + clr)
+            )
 
         recess = sign * (outer_bounds[direction] - front)
         if recess <= trigger_recess_mm + 1e-6:

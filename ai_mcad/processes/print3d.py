@@ -24,6 +24,8 @@ from ..geometry import (
     export_stl,
     make_box,
     make_cylinder,
+    make_port_profile_polygon_2d,
+    make_port_profile_solid,
     make_rounded_box,
     plan_flush_bezel_groups,
     solid_bbox_mm,
@@ -336,6 +338,9 @@ def build_print3d_enclosure(
     # Collect top cutouts first so closely adjacent top ribbon slots (e.g. CSI0 + DSI1)
     # automatically merge instead of creating a sub-minimum-thickness sliver web.
     pending_top_rects: list[tuple[str, float, float, float, float]] = []
+    # Collect low conformal side-wall ports (e.g. stadium USB-C / trapezoid Micro-HDMI below split_z)
+    # so top_shell drops a flush stepped curtain down to form closed 360° 45°-self-supporting openings.
+    low_profiled_by_dir: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
 
     for pir in ir.get("ports", []):
         pid = pir["port_id"]
@@ -343,6 +348,7 @@ def build_print3d_enclosure(
             continue
         p = port_map[pid]
         bb = p["bbox_mm"]
+        prof = p.get("opening_profile")
         clr = float(pir.get("clearance_mm", 0.8))
         direction = pir["direction"]
         style = pir.get("style", "cutout")
@@ -439,6 +445,103 @@ def build_print3d_enclosure(
                     "plunger_width_mm": round(plunger_w, 3),
                 }
             )
+            continue
+
+        # Conformal profiled side openings (stadium USB-C, 45°-trapezoid Micro-HDMI/HDMI, tight PCB-hiding rect)
+        if direction in ("east", "west", "south", "north") and p["side"] == "top" and prof is not None:
+            pshape = str(prof.get("shape", "rect"))
+            z_floor_min = bt + 0.02
+            if pshape in ("stadium", "trapezoid"):
+                poly_sz = make_port_profile_polygon_2d(
+                    prof,
+                    clearance_mm=clr,
+                    z_floor_min_mm=z_floor_min,
+                    mode="print3d_45deg",
+                )
+                s0 = min(pt[0] for pt in poly_sz)
+                s1 = max(pt[0] for pt in poly_sz)
+                z0 = min(pt[1] for pt in poly_sz)
+                z1 = min(in_z1 - 0.2, max(pt[1] for pt in poly_sz))
+                if z1 < split_z + 0.15:
+                    low_profiled_by_dir[direction].append(
+                        {
+                            "port_id": pid,
+                            "shape": pshape,
+                            "poly_sz": poly_sz,
+                            "s0": s0,
+                            "s1": s1,
+                            "z0": z0,
+                            "z1": z1,
+                        }
+                    )
+                    continue
+                # Tall profiled port crossing split_z: cut exact 45°-self-supporting profile across both shells
+                if direction == "east":
+                    c_lo, c_hi = in_x1 - 1.0, out_x1 + 2.0
+                elif direction == "west":
+                    c_lo, c_hi = out_x0 - 2.0, in_x0 + 1.0
+                elif direction == "south":
+                    c_lo, c_hi = out_y0 - 2.0, in_y0 + 1.0
+                else:
+                    c_lo, c_hi = in_y1 - 1.0, out_y1 + 2.0
+                prof_cut = make_port_profile_solid(direction, c_lo, c_hi, poly_sz)
+                bot_solid = bot_solid.cut(prof_cut)
+                top_solid = top_solid.cut(prof_cut)
+                # Ensure bottom shell stays open above profile mid-height up to split_z (zero bridge in bottom)
+                z_mid = 0.5 * (z0 + z1)
+                if direction in ("east", "west"):
+                    bot_open = make_box(c_lo, c_hi, s0, s1, z_mid, split_z + lip_h_eff + 2.0)
+                else:
+                    bot_open = make_box(s0, s1, c_lo, c_hi, z_mid, split_z + lip_h_eff + 2.0)
+                bot_solid = bot_solid.cut(bot_open)
+                port_records.append(
+                    {
+                        "port_id": pid,
+                        "direction": direction,
+                        "shape": pshape,
+                        "opening_s": [round(s0, 3), round(s1, 3)],
+                        "opening_z": [round(z0, 3), round(z1, 3)],
+                    }
+                )
+                continue
+
+            # Tight rectangular top-side shielded_io port with PCB-hiding sill (z0 >= bt + 0.02)
+            s0 = float(prof["s_min_mm"]) - clr
+            s1 = float(prof["s_max_mm"]) + clr
+            z0 = max(z_floor_min, float(prof["z_min_mm"]) - min(clr, 0.14))
+            z1 = min(in_z1 - 0.2, float(prof["z_max_mm"]) + clr)
+            if direction == "east":
+                cut_bot = make_box(in_x1 - 1.0, out_x1 + 2.0, s0, s1, z0, split_z + lip_h_eff + 2.0)
+                bot_solid = bot_solid.cut(cut_bot)
+                cut_top_applied = z1 > split_z + 0.35 or (float(prof["z_max_mm"]) + 0.40 > split_z + 0.15 and z1 > split_z + 0.15)
+                if cut_top_applied:
+                    top_solid = top_solid.cut(make_box(in_x1 - 1.0, out_x1 + 2.0, s0, s1, split_z - 1.0, z1))
+                z_top_eff = z1 if cut_top_applied else split_z + 0.15
+                port_records.append({"port_id": pid, "direction": direction, "shape": pshape, "opening_y": [round(s0, 3), round(s1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
+            elif direction == "west":
+                cut_bot = make_box(out_x0 - 2.0, in_x0 + 1.0, s0, s1, z0, split_z + lip_h_eff + 2.0)
+                bot_solid = bot_solid.cut(cut_bot)
+                cut_top_applied = z1 > split_z + 0.35 or (float(prof["z_max_mm"]) + 0.40 > split_z + 0.15 and z1 > split_z + 0.15)
+                if cut_top_applied:
+                    top_solid = top_solid.cut(make_box(out_x0 - 2.0, in_x0 + 1.0, s0, s1, split_z - 1.0, z1))
+                z_top_eff = z1 if cut_top_applied else split_z + 0.15
+                port_records.append({"port_id": pid, "direction": direction, "shape": pshape, "opening_y": [round(s0, 3), round(s1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
+            elif direction == "south":
+                cut_bot = make_box(s0, s1, out_y0 - 2.0, in_y0 + 1.0, z0, split_z + lip_h_eff + 2.0)
+                bot_solid = bot_solid.cut(cut_bot)
+                cut_top_applied = z1 > split_z + 0.35 or (float(prof["z_max_mm"]) + 0.40 > split_z + 0.15 and z1 > split_z + 0.15)
+                if cut_top_applied:
+                    top_solid = top_solid.cut(make_box(s0, s1, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, z1))
+                z_top_eff = z1 if cut_top_applied else split_z + 0.15
+                port_records.append({"port_id": pid, "direction": direction, "shape": pshape, "opening_x": [round(s0, 3), round(s1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
+            else:
+                cut_bot = make_box(s0, s1, in_y1 - 1.0, out_y1 + 2.0, z0, split_z + lip_h_eff + 2.0)
+                bot_solid = bot_solid.cut(cut_bot)
+                cut_top_applied = z1 > split_z + 0.35 or (float(prof["z_max_mm"]) + 0.40 > split_z + 0.15 and z1 > split_z + 0.15)
+                if cut_top_applied:
+                    top_solid = top_solid.cut(make_box(s0, s1, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, z1))
+                z_top_eff = z1 if cut_top_applied else split_z + 0.15
+                port_records.append({"port_id": pid, "direction": direction, "shape": pshape, "opening_x": [round(s0, 3), round(s1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
             continue
 
         if direction == "east":
@@ -548,6 +651,62 @@ def build_print3d_enclosure(
                 break
         if not merged:
             merged_top.append(([pid], x0, x1, y0, y1))
+
+    # --- 3a. FLUSH STEPPED SPLIT-CURTAIN FOR LOW CONFORMAL SIDE PORTS (e.g. USB-C / Micro-HDMI) ---
+    # Drops top_shell flush outer wall down to port centerline so bottom_shell forms the 45° lower cradle
+    # (+Z self-supporting) and top_shell forms the 45° upper cap (-Z inverted self-supporting) with 0 overhang
+    # and 0.15 mm seam clearance -> zero self-interference and zero bezel pockets!
+    for direction, items in low_profiled_by_dir.items():
+        if not items:
+            continue
+        items.sort(key=lambda d: d["s0"])
+        groups: list[list[dict[str, Any]]] = []
+        for item in items:
+            if groups and (item["s0"] - groups[-1][-1]["s1"]) < 6.0:
+                groups[-1].append(item)
+            else:
+                groups.append([item])
+
+        if direction in ("south", "north"):
+            lim_lo, lim_hi = out_x0 + r_out + 0.5, out_x1 - r_out - 0.5
+            w_lo, w_hi = (out_y0, in_y0) if direction == "south" else (in_y1, out_y1)
+            c_lo, c_hi = (out_y0 - 2.0, in_y0 + 1.0) if direction == "south" else (in_y1 - 1.0, out_y1 + 2.0)
+        else:
+            lim_lo, lim_hi = out_y0 + r_out + 0.5, out_y1 - r_out - 0.5
+            w_lo, w_hi = (out_x0, in_x0) if direction == "west" else (in_x1, out_x1)
+            c_lo, c_hi = (out_x0 - 2.0, in_x0 + 1.0) if direction == "west" else (in_x1 - 1.0, out_x1 + 2.0)
+
+        for grp in groups:
+            bay_s0 = max(lim_lo, min(it["s0"] for it in grp) - 1.8)
+            bay_s1 = min(lim_hi, max(it["s1"] for it in grp) + 1.8)
+            z_split_local = round(
+                0.5 * (max(it["z0"] for it in grp) + min(it["z1"] for it in grp)),
+                3,
+            )
+            z_curtain_top = max(z_step_lo + 0.6, split_z + seam_gap + 0.6)
+            if direction in ("south", "north"):
+                bot_relief = make_box(bay_s0 - seam_gap, bay_s1 + seam_gap, c_lo, c_hi, z_split_local, split_z + lip_h_eff + 2.0)
+                top_curtain = make_box(bay_s0, bay_s1, w_lo, w_hi, z_split_local + seam_gap, z_curtain_top)
+            else:
+                bot_relief = make_box(c_lo, c_hi, bay_s0 - seam_gap, bay_s1 + seam_gap, z_split_local, split_z + lip_h_eff + 2.0)
+                top_curtain = make_box(w_lo, w_hi, bay_s0, bay_s1, z_split_local + seam_gap, z_curtain_top)
+            bot_solid = bot_solid.cut(bot_relief)
+            top_solid = top_solid.fuse(top_curtain)
+
+            for it in grp:
+                prof_cut = make_port_profile_solid(direction, c_lo, c_hi, it["poly_sz"])
+                bot_solid = bot_solid.cut(prof_cut)
+                top_solid = top_solid.cut(prof_cut)
+                port_records.append(
+                    {
+                        "port_id": it["port_id"],
+                        "direction": direction,
+                        "shape": it["shape"],
+                        "opening_s": [round(it["s0"], 3), round(it["s1"], 3)],
+                        "opening_z": [round(it["z0"], 3), round(it["z1"], 3)],
+                        "local_split_z_mm": z_split_local,
+                    }
+                )
 
     for ids, x0, x1, y0, y1 in merged_top:
         cut_roof = make_rounded_box(

@@ -481,46 +481,110 @@ def format_port_label(port: dict[str, Any]) -> tuple[str, str]:
 
 
 def build_port_labels(contract: dict[str, Any]) -> list[dict[str, Any]]:
-    """Generate contract-driven 3D port callout anchors and outward offset positions."""
-    labels: list[dict[str, Any]] = []
-    for p in contract.get("ports", []):
-        bb = p.get("bbox_mm")
-        if not isinstance(bb, dict):
-            continue
-        direction = str(p.get("direction") or "top").strip().lower()
-        normal = _DIRECTION_NORMALS.get(direction, [0.0, 0.0, 1.0])
+    """Generate contract-driven 3D port callout anchors pulled clear of metallic port apertures.
+
+    Side-wall ports pin their leader anchor at the top or bottom lip midpoint and pull the label
+    both outward along the wall normal and vertically away along +Z / -Z (alternating across
+    adjacent ports on the same wall) so floating capsules never obscure USB-C / Micro-HDMI faces.
+    """
+    valid_ports = [p for p in contract.get("ports", []) if isinstance(p.get("bbox_mm"), dict)]
+
+    # Group top-mounted side ports per wall sorted along their tangent axis for alternating up/down tiers
+    side_tiers: dict[str, str] = {}
+    side_z_lifts: dict[str, float] = {}
+    for side_dir in ("east", "west", "south", "north"):
+        group = [
+            p
+            for p in valid_ports
+            if str(p.get("direction") or "").strip().lower() == side_dir and str(p.get("side") or "top") != "bottom"
+        ]
+        if side_dir in ("south", "north"):
+            group.sort(key=lambda p: 0.5 * (float(p["bbox_mm"]["xmin"]) + float(p["bbox_mm"]["xmax"])))
+        else:
+            group.sort(key=lambda p: 0.5 * (float(p["bbox_mm"]["ymin"]) + float(p["bbox_mm"]["ymax"])))
+
+        up_coords: list[float] = []
+        for idx, p in enumerate(group):
+            bb = p["bbox_mm"]
+            s_c = (
+                0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+                if side_dir in ("south", "north")
+                else 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+            )
+            if idx % 2 == 0:
+                side_tiers[str(p["id"])] = "up"
+                close_up = any(abs(s_c - prev_s) < 15.0 for prev_s in up_coords)
+                side_z_lifts[str(p["id"])] = 10.5 if close_up else 7.5
+                up_coords.append(s_c)
+            else:
+                side_tiers[str(p["id"])] = "down"
+                side_z_lifts[str(p["id"])] = -5.2
+
+    # Stagger closely adjacent top-surface ports along +Z so Iso-view callouts never stack
+    top_ports = [p for p in valid_ports if str(p.get("direction") or "top").strip().lower() == "top"]
+    top_ports.sort(key=lambda p: (float(p["bbox_mm"]["xmin"]), float(p["bbox_mm"]["ymin"])))
+    top_z_lifts: dict[str, float] = {}
+    placed_top: list[tuple[float, float, float]] = []
+    for p in top_ports:
+        bb = p["bbox_mm"]
         cx = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
         cy = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
-        cz = 0.5 * (float(bb["zmin"]) + float(bb["zmax"]))
+        lift = 5.5
+        if any(((cx - px) ** 2 + (cy - py) ** 2) ** 0.5 < 10.0 and abs(plift - lift) < 2.0 for px, py, plift in placed_top):
+            lift = 9.5
+        top_z_lifts[str(p["id"])] = lift
+        placed_top.append((cx, cy, lift))
 
-        if direction == "east":
-            anchor = [float(bb["xmax"]), cy, cz]
-            offset = 3.0
-        elif direction == "west":
-            anchor = [float(bb["xmin"]), cy, cz]
-            offset = 3.0
-        elif direction == "north":
-            anchor = [cx, float(bb["ymax"]), cz]
-            offset = 3.0
-        elif direction == "south":
-            anchor = [cx, float(bb["ymin"]), cz]
-            offset = 3.0
+    labels: list[dict[str, Any]] = []
+    for p in valid_ports:
+        pid = str(p["id"])
+        bb = p["bbox_mm"]
+        prof = p.get("opening_profile")
+        direction = str(p.get("direction") or "top").strip().lower()
+        side_mount = str(p.get("side") or "top").strip().lower()
+        normal = _DIRECTION_NORMALS.get(direction, [0.0, 0.0, 1.0])
+
+        cx = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+        cy = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+        z_lo = float(prof["z_min_mm"]) if prof else float(bb["zmin"])
+        z_hi = float(prof["z_max_mm"]) if prof else float(bb["zmax"])
+
+        if direction in ("east", "west", "north", "south"):
+            if side_mount == "bottom":
+                tier = "down"
+                z_anchor = z_lo
+                z_lift = -4.5
+            else:
+                tier = side_tiers.get(pid, "up")
+                z_anchor = z_hi if tier == "up" else z_lo
+                z_lift = side_z_lifts.get(pid, 7.5 if tier == "up" else -5.2)
+
+            out_off = 3.2
+            if direction == "east":
+                anchor = [float(bb["xmax"]), float(prof["center_s_mm"]) if prof else cy, z_anchor]
+            elif direction == "west":
+                anchor = [float(bb["xmin"]), float(prof["center_s_mm"]) if prof else cy, z_anchor]
+            elif direction == "north":
+                anchor = [float(prof["center_s_mm"]) if prof else cx, float(bb["ymax"]), z_anchor]
+            else:
+                anchor = [float(prof["center_s_mm"]) if prof else cx, float(bb["ymin"]), z_anchor]
+
+            label_anchor = [
+                anchor[0] + normal[0] * out_off,
+                anchor[1] + normal[1] * out_off,
+                anchor[2] + z_lift,
+            ]
         elif direction == "bottom":
             anchor = [cx, cy, float(bb["zmin"])]
-            offset = 3.2
+            label_anchor = [cx, cy, float(bb["zmin"]) - 5.5]
         else:
             anchor = [cx, cy, float(bb["zmax"])]
-            offset = 3.2
+            label_anchor = [cx, cy, float(bb["zmax"]) + top_z_lifts.get(pid, 5.5)]
 
-        label_anchor = [
-            anchor[0] + normal[0] * offset,
-            anchor[1] + normal[1] * offset,
-            anchor[2] + normal[2] * offset,
-        ]
         label_text, tone = format_port_label(p)
         labels.append(
             {
-                "id": str(p["id"]),
+                "id": pid,
                 "label": label_text,
                 "category": str(p.get("category") or "port"),
                 "tone": tone,

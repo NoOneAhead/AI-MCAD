@@ -61,6 +61,11 @@ def test_all_three_processes_zero_interference_positive(rpi5_contract):
                 f"{proc} {sp['port_id']} opening_top_gap_mm={sp['opening_top_gap_mm']} out of [0.15, 1.25]"
             )
             assert sp["opening_top_gap_passed"] is True
+        by_pid = {p["port_id"]: p for p in ver["port_clearances"]["ports"]}
+        assert by_pid["J_USBC"]["opening_profile_shape"] == "stadium"
+        assert by_pid["J_HDMI0"]["opening_profile_shape"] == "trapezoid"
+        assert by_pid["J_HDMI1"]["opening_profile_shape"] == "trapezoid"
+        assert by_pid["J_ETH"]["opening_profile_shape"] == "rect"
         internal_ports = {
             p["port_id"]: p
             for p in ver["port_clearances"]["ports"]
