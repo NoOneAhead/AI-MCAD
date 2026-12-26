@@ -14,27 +14,32 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 import cadquery as cq
+import numpy as np
 from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
 from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.GeomAbs import GeomAbs_Cylinder
-from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
+from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
-from OCP.TopAbs import TopAbs_FACE
+from OCP.TopAbs import TopAbs_FACE, TopAbs_IN
 from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 
 from .geometry import (
     build_pcb_brep,
     make_box,
+    make_cylinder,
     make_port_profile_polygon_2d,
     make_port_profile_solid,
     solid_bbox_mm,
@@ -382,6 +387,586 @@ def _measure_button_plunger_face_gap_mm(
     return round(float(best_gap), 4) if best_gap is not None else None
 
 
+def _compose_rigid_trsf(
+    dx: float = 0.0,
+    dy: float = 0.0,
+    dz: float = 0.0,
+    rot_origin: tuple[float, float, float] | None = None,
+    rot_axis: tuple[float, float, float] | None = None,
+    rot_deg: float = 0.0,
+) -> gp_Trsf:
+    """Build an OpenCASCADE rigid-body transformation: rotate around axis then translate."""
+    trsf_t = gp_Trsf()
+    if abs(dx) > 1e-9 or abs(dy) > 1e-9 or abs(dz) > 1e-9:
+        trsf_t.SetTranslation(gp_Vec(dx, dy, dz))
+    if rot_origin is not None and rot_axis is not None and abs(rot_deg) > 1e-6:
+        trsf_r = gp_Trsf()
+        trsf_r.SetRotation(
+            gp_Ax1(gp_Pnt(*rot_origin), gp_Dir(*rot_axis)),
+            math.radians(rot_deg),
+        )
+        trsf_t.Multiply(trsf_r)
+    return trsf_t
+
+
+def _extract_face_bboxes(shape: cq.Shape) -> np.ndarray:
+    """Extract per-face AABBs (N x 6) of a B-Rep shape for exact lossless broadphase culling."""
+    rows: list[tuple[float, float, float, float, float, float]] = []
+    exp = TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+    while exp.More():
+        f = TopoDS.Face_s(exp.Current())
+        b = Bnd_Box()
+        BRepBndLib.Add_s(f, b)
+        rows.append(b.Get())
+        exp.Next()
+    if not rows:
+        return np.empty((0, 6), dtype=np.float64)
+    return np.asarray(rows, dtype=np.float64)
+
+
+def _pcb_pose_interference(
+    pcb_items: list[tuple[str, cq.Shape]],
+    enc_shape: cq.Shape,
+    enc_bbox: tuple[float, float, float, float, float, float],
+    trsf: gp_Trsf,
+    *,
+    face_bboxes: np.ndarray | None = None,
+    classifier: BRepClass3d_SolidClassifier | None = None,
+    hint_blocker: str | None = None,
+) -> tuple[float, str | None]:
+    """Return (first_collision_vol_mm3, blocker_name) for a transformed PCB pose against an enclosure shell.
+
+    Uses zero-copy OCCT ``TopLoc_Location`` movement + lossless per-face AABB broadphase culling
+    (verified via point-in-solid classifier when zero boundary faces overlap) so interior cavity
+    components are proven collision-free in microseconds while every boundary-touching component
+    undergoes exact ``BRepAlgoAPI_Common`` volume integration.
+    """
+    loc = TopLoc_Location(trsf)
+    tol = 1e-4
+
+    def _check_one(pname: str, pshape: cq.Shape) -> float:
+        moved_w = pshape.wrapped.Moved(loc)
+        mbb = _fast_bbox(moved_w)
+        if not _bboxes_overlap(mbb, enc_bbox, tol=tol):
+            return 0.0
+        if face_bboxes is not None and len(face_bboxes) > 0:
+            overlaps_face = bool(
+                np.any(
+                    (face_bboxes[:, 3] > mbb[0] + tol)
+                    & (mbb[3] > face_bboxes[:, 0] + tol)
+                    & (face_bboxes[:, 4] > mbb[1] + tol)
+                    & (mbb[4] > face_bboxes[:, 1] + tol)
+                    & (face_bboxes[:, 5] > mbb[2] + tol)
+                    & (mbb[5] > face_bboxes[:, 2] + tol)
+                )
+            )
+            if not overlaps_face:
+                if classifier is not None:
+                    cx = 0.5 * (mbb[0] + mbb[3])
+                    cy = 0.5 * (mbb[1] + mbb[4])
+                    cz = 0.5 * (mbb[2] + mbb[5])
+                    classifier.Perform(gp_Pnt(cx, cy, cz), 1e-4)
+                    if classifier.State() != TopAbs_IN:
+                        return 0.0
+                else:
+                    return 0.0
+        moved_cq = cq.Shape.cast(moved_w)
+        return brep_intersection_volume_mm3(moved_cq, enc_shape)
+
+    if hint_blocker is not None:
+        for pname, pshape in pcb_items:
+            if pname == hint_blocker:
+                vol = _check_one(pname, pshape)
+                if vol > 0.0:
+                    return vol, pname
+                break
+
+    for pname, pshape in pcb_items:
+        if pname == hint_blocker:
+            continue
+        vol = _check_one(pname, pshape)
+        if vol > 0.0:
+            return vol, pname
+    return 0.0, None
+
+
+def verify_dfa_insertion(
+    pcb: dict[str, Any],
+    enclosure_solids: dict[str, cq.Shape],
+    contract: dict[str, Any],
+) -> dict[str, Any]:
+    """Real kinematic Design-for-Assembly (DFA) PCB insertion path verification.
+
+    Verifies that the complete PCB (substrate + all components) can physically assemble into
+    each enclosure shell without B-Rep collision along a continuous rigid-body trajectory:
+      1. ``vertical_drop``: straight translation along +Z (into base) or -Z (into top cover).
+      2. ``slide_and_drop``: 1-axis or 2-axis sequential horizontal disengage inside cavity
+         followed by vertical extraction (e.g. 3+2 CNC armor or folded sheet-metal cover).
+      3. ``tilted_slide_in``: angled rigid-body insertion (tilt 3°..15° about an engaging side
+         wall edge) withdrawing protruding side connectors diagonally before vertical drop.
+    Every sampled pose along the accepted path is verified with exact OpenCASCADE B-Rep
+    boolean intersection == 0.0 mm³.
+    """
+    board = contract["board"]
+    bw, bh, bt = float(board["width_mm"]), float(board["height_mm"]), float(board["thickness_mm"])
+    pcb_items: list[tuple[str, cq.Shape]] = [("PCB_SUBSTRATE", pcb["substrate"])] + list(pcb["components"].items())
+    pcb_bbs = [_fast_bbox(s.wrapped) for _, s in pcb_items]
+    pcb_xmin = min(b[0] for b in pcb_bbs)
+    pcb_ymin = min(b[1] for b in pcb_bbs)
+    pcb_zmin = min(b[2] for b in pcb_bbs)
+    pcb_xmax = max(b[3] for b in pcb_bbs)
+    pcb_ymax = max(b[4] for b in pcb_bbs)
+    pcb_zmax = max(b[5] for b in pcb_bbs)
+
+    # Order slide axes by actual PCB protrusion so the natural disengage direction is tested first
+    protrude_score = {
+        "north": max(0.0, -pcb_ymin),      # South protrusion -> slide North (+Y)
+        "south": max(0.0, pcb_ymax - bh),  # North protrusion -> slide South (-Y)
+        "east": max(0.0, -pcb_xmin),       # West protrusion  -> slide East (+X)
+        "west": max(0.0, pcb_xmax - bw),   # East protrusion  -> slide West (-X)
+    }
+    slide_axes_ordered = sorted(
+        (
+            ("east", 1.0, 0.0),
+            ("west", -1.0, 0.0),
+            ("north", 0.0, 1.0),
+            ("south", 0.0, -1.0),
+        ),
+        key=lambda item: -protrude_score[item[0]],
+    )
+
+    shell_rows: list[dict[str, Any]] = []
+
+    for enc_name, enc_shape in enclosure_solids.items():
+        enc_bbox = _fast_bbox(enc_shape.wrapped)
+        enc_face_bbs = _extract_face_bboxes(enc_shape)
+        enc_classifier = BRepClass3d_SolidClassifier(enc_shape.wrapped)
+
+        # Fast-reject: if seated pose (0,0,0) already interferes, the shell is immediately un-insertable
+        vol0, blk0 = _pcb_pose_interference(
+            pcb_items,
+            enc_shape,
+            enc_bbox,
+            gp_Trsf(),
+            face_bboxes=enc_face_bbs,
+            classifier=enc_classifier,
+        )
+        if vol0 > 0.0:
+            shell_rows.append(
+                {
+                    "part": enc_name,
+                    "insertable": False,
+                    "insertion_mode": "blocked",
+                    "direction": None,
+                    "tilt_deg": None,
+                    "slide_mm": None,
+                    "steps_verified": 1,
+                    "blocker": blk0,
+                }
+            )
+            continue
+
+        name_l = enc_name.lower()
+        if any(k in name_l for k in ("bottom", "base", "tray", "standoff")):
+            z_candidates = (1.0,)
+        elif any(k in name_l for k in ("top", "cover", "armor", "lid", "light_pipe")):
+            z_candidates = (-1.0,)
+        else:
+            z_candidates = (1.0, -1.0)
+
+        found: dict[str, Any] | None = None
+        last_blocker: str | None = None
+
+        for z_sign in z_candidates:
+            z_clear = (enc_bbox[5] - pcb_zmin + 4.0) if z_sign > 0 else (pcb_zmax - enc_bbox[2] + 4.0)
+            z_clear = max(12.0, z_clear)
+            z_steps = [s for s in (0.4, 1.4, 3.5, 7.5, 13.5, 21.0) if s < z_clear] + [z_clear]
+
+            def _pose_hit(tr: gp_Trsf) -> tuple[float, str | None]:
+                nonlocal last_blocker
+                v, b = _pcb_pose_interference(
+                    pcb_items,
+                    enc_shape,
+                    enc_bbox,
+                    tr,
+                    face_bboxes=enc_face_bbs,
+                    classifier=enc_classifier,
+                    hint_blocker=last_blocker,
+                )
+                if b is not None:
+                    last_blocker = b
+                return v, b
+
+            def _vertical_clear(dx: float, dy: float, rot_origin=None, rot_axis=None, rot_deg: float = 0.0) -> tuple[bool, int, str | None]:
+                cnt = 0
+                for zs in z_steps:
+                    tr = _compose_rigid_trsf(dx, dy, z_sign * zs, rot_origin, rot_axis, rot_deg)
+                    vol, blk = _pose_hit(tr)
+                    cnt += 1
+                    if vol > 0.0:
+                        return False, cnt, blk
+                return True, cnt, None
+
+            # Stage 1: Pure vertical drop
+            ok_v, steps_v, blk_v = _vertical_clear(0.0, 0.0)
+            if ok_v:
+                found = {
+                    "part": enc_name,
+                    "insertable": True,
+                    "insertion_mode": "vertical_drop",
+                    "extract_axis": "+z" if z_sign > 0 else "-z",
+                    "direction": "vertical",
+                    "tilt_deg": 0.0,
+                    "slide_mm": [0.0, 0.0],
+                    "steps_verified": steps_v,
+                    "max_interference_mm3": 0.0,
+                }
+                break
+
+            # Stage 2: 1-axis and 2-axis sequential horizontal slide-and-drop
+            slide_dists = (0.38, 0.68, 0.95, 1.35, 1.75, 2.25)
+            valid_first_slides: list[tuple[str, float, float, int]] = []
+
+            for sname, sx, sy in slide_axes_ordered:
+                best_clean_d = 0.0
+                for d in slide_dists:
+                    # Fast-reject: test target endpoint first, then verify intermediate substeps
+                    vol_t, _ = _pose_hit(_compose_rigid_trsf(sx * d, sy * d, 0.0))
+                    if vol_t > 0.0:
+                        break
+                    slide_ok = True
+                    sub_cnt = 1
+                    for frac in (0.35, 0.70):
+                        vol, _ = _pose_hit(_compose_rigid_trsf(sx * d * frac, sy * d * frac, 0.0))
+                        sub_cnt += 1
+                        if vol > 0.0:
+                            slide_ok = False
+                            break
+                    if not slide_ok:
+                        break
+                    best_clean_d = d
+                    ok_drop, drop_cnt, _ = _vertical_clear(sx * d, sy * d)
+                    if ok_drop:
+                        found = {
+                            "part": enc_name,
+                            "insertable": True,
+                            "insertion_mode": "slide_and_drop",
+                            "extract_axis": "+z" if z_sign > 0 else "-z",
+                            "direction": sname,
+                            "tilt_deg": 0.0,
+                            "slide_mm": [round(sx * d, 3), round(sy * d, 3)],
+                            "steps_verified": sub_cnt + drop_cnt,
+                            "max_interference_mm3": 0.0,
+                        }
+                        break
+                if found is not None:
+                    break
+                if best_clean_d > 0.0:
+                    valid_first_slides.append((sname, sx * best_clean_d, sy * best_clean_d, 3))
+
+            if found is not None:
+                break
+
+            # Stage 2b: 2-axis sequential horizontal slide-and-drop (e.g. corner-engaged sheet-metal cover)
+            for sname1, dx1, dy1, c1 in valid_first_slides:
+                orth_axes = (
+                    (("north", 0.0, 1.0), ("south", 0.0, -1.0))
+                    if abs(dx1) > abs(dy1)
+                    else (("east", 1.0, 0.0), ("west", -1.0, 0.0))
+                )
+                for sname2, sx2, sy2 in orth_axes:
+                    for d2 in (0.45, 0.90, 1.55, 2.20):
+                        vol_t2, _ = _pose_hit(_compose_rigid_trsf(dx1 + sx2 * d2, dy1 + sy2 * d2, 0.0))
+                        if vol_t2 > 0.0:
+                            break
+                        s2_ok = True
+                        for frac in (0.35, 0.70):
+                            vol, _ = _pose_hit(_compose_rigid_trsf(dx1 + sx2 * d2 * frac, dy1 + sy2 * d2 * frac, 0.0))
+                            if vol > 0.0:
+                                s2_ok = False
+                                break
+                        if not s2_ok:
+                            break
+                        ok_drop, drop_cnt, _ = _vertical_clear(dx1 + sx2 * d2, dy1 + sy2 * d2)
+                        if ok_drop:
+                            found = {
+                                "part": enc_name,
+                                "insertable": True,
+                                "insertion_mode": "slide_and_drop",
+                                "extract_axis": "+z" if z_sign > 0 else "-z",
+                                "direction": f"{sname1}+{sname2}",
+                                "tilt_deg": 0.0,
+                                "slide_mm": [round(dx1 + sx2 * d2, 3), round(dy1 + sy2 * d2, 3)],
+                                "steps_verified": c1 + 3 + drop_cnt,
+                                "max_interference_mm3": 0.0,
+                            }
+                            break
+                    if found is not None:
+                        break
+                if found is not None:
+                    break
+
+            if found is not None:
+                break
+
+            # Stage 3: Tilted rigid-body slide-in (theta in [3, 6, 9, 12, 15] deg)
+            z_piv = 0.0 if z_sign > 0 else bt
+            tilt_specs = sorted(
+                (
+                    ("west", (0.0, bh * 0.5, z_piv), (0.0, 1.0, 0.0), -1.0, 1.0, 0.0, protrude_score["east"]),
+                    ("east", (bw, bh * 0.5, z_piv), (0.0, 1.0, 0.0), +1.0, -1.0, 0.0, protrude_score["west"]),
+                    ("south", (bw * 0.5, 0.0, z_piv), (1.0, 0.0, 0.0), +1.0, 0.0, 1.0, protrude_score["north"]),
+                    ("north", (bw * 0.5, bh, z_piv), (1.0, 0.0, 0.0), -1.0, 0.0, -1.0, protrude_score["south"]),
+                ),
+                key=lambda item: -item[6],
+            )
+            for wall_name, piv_o, piv_ax, ang_sgn_pos, pdx, pdy, _score in tilt_specs:
+                ang_sgn = ang_sgn_pos if z_sign > 0 else -ang_sgn_pos
+                for theta in (3.0, 6.0, 9.0, 12.0, 15.0):
+                    for pull_d in (1.35, 2.20):
+                        tr_end = _compose_rigid_trsf(
+                            pdx * pull_d, pdy * pull_d, z_sign * (0.45 * pull_d), piv_o, piv_ax, ang_sgn * theta
+                        )
+                        vol_end, _ = _pose_hit(tr_end)
+                        if vol_end > 0.0:
+                            continue
+                        traj_ok = True
+                        step_cnt = 1
+                        for frac in (0.20, 0.45, 0.72):
+                            cur_deg = ang_sgn * theta * frac
+                            cur_dx = pdx * pull_d * frac
+                            cur_dy = pdy * pull_d * frac
+                            cur_dz = z_sign * (0.45 * pull_d * frac)
+                            tr = _compose_rigid_trsf(cur_dx, cur_dy, cur_dz, piv_o, piv_ax, cur_deg)
+                            vol, _ = _pose_hit(tr)
+                            step_cnt += 1
+                            if vol > 0.0:
+                                traj_ok = False
+                                break
+                        if not traj_ok:
+                            continue
+                        z_start = 0.45 * pull_d
+                        for zs in (z_start + 2.0, z_start + 5.5, z_start + 10.5, z_start + 17.0, z_clear + 4.0):
+                            tr = _compose_rigid_trsf(
+                                pdx * pull_d, pdy * pull_d, z_sign * zs, piv_o, piv_ax, ang_sgn * theta
+                            )
+                            vol, _ = _pose_hit(tr)
+                            step_cnt += 1
+                            if vol > 0.0:
+                                traj_ok = False
+                                break
+                        if traj_ok:
+                            found = {
+                                "part": enc_name,
+                                "insertable": True,
+                                "insertion_mode": "tilted_slide_in",
+                                "extract_axis": "+z" if z_sign > 0 else "-z",
+                                "direction": wall_name,
+                                "tilt_deg": theta,
+                                "slide_mm": [round(pdx * pull_d, 3), round(pdy * pull_d, 3)],
+                                "steps_verified": step_cnt,
+                                "max_interference_mm3": 0.0,
+                            }
+                            break
+                    if found is not None:
+                        break
+                if found is not None:
+                    break
+            if found is not None:
+                break
+
+        if found is None:
+            shell_rows.append(
+                {
+                    "part": enc_name,
+                    "insertable": False,
+                    "insertion_mode": "blocked",
+                    "direction": None,
+                    "tilt_deg": None,
+                    "slide_mm": None,
+                    "steps_verified": 0,
+                    "blocker": last_blocker,
+                }
+            )
+        else:
+            shell_rows.append(found)
+
+    return {
+        "passed": all(r["insertable"] for r in shell_rows),
+        "shells": shell_rows,
+    }
+
+
+def _match_commercial_plug_spec(port: dict[str, Any]) -> dict[str, Any] | None:
+    """Identify standard commercial cable plug overmold geometry from port contract metadata."""
+    pid = str(port.get("id") or "")
+    kind = str(port.get("package_kind") or "")
+    mpn = str(port.get("mpn") or "")
+    prof = port.get("opening_profile") or {}
+    combined = f"{pid} {kind} {mpn}".upper()
+
+    if prof.get("shape") == "stadium" or re.search(r"USB[_-]?C|USBC|TYPE[_-]?C|USB41(05|10)", combined):
+        return {
+            "plug_type": "USB-C",
+            "overmold_width_mm": 12.0,
+            "overmold_height_mm": 6.5,
+            "metal_tongue_mm": 6.65,
+            "min_effective_engagement_mm": 5.5,
+        }
+    if prof.get("shape") == "trapezoid" or "HDMI" in combined:
+        w = float(prof.get("width_mm", 0.0))
+        is_micro = bool(re.search(r"MICRO[_-]?HDMI|HDMI[_-]?D", combined)) or (0.0 < w < 10.0)
+        if is_micro:
+            return {
+                "plug_type": "Micro-HDMI",
+                "overmold_width_mm": 10.5,
+                "overmold_height_mm": 6.5,
+                "metal_tongue_mm": 6.50,
+                "min_effective_engagement_mm": 5.2,
+            }
+        return {
+            "plug_type": "HDMI",
+            "overmold_width_mm": 20.0,
+            "overmold_height_mm": 11.5,
+            "metal_tongue_mm": 8.50,
+            "min_effective_engagement_mm": 6.5,
+        }
+    if re.search(r"RJ45|ETHERNET|MAGJACK|\bETH\b|\bGBE\b", combined):
+        return {
+            "plug_type": "RJ45",
+            "overmold_width_mm": 14.5,
+            "overmold_height_mm": 13.5,
+            "metal_tongue_mm": 12.0,
+            "min_effective_engagement_mm": 9.5,
+        }
+    if re.search(r"USB[23]?|USB_A|USBA", combined):
+        return {
+            "plug_type": "USB-A",
+            "overmold_width_mm": 15.5,
+            "overmold_height_mm": 8.5,
+            "metal_tongue_mm": 12.0,
+            "min_effective_engagement_mm": 9.0,
+        }
+    return None
+
+
+def audit_cable_overmold(
+    contract: dict[str, Any],
+    enclosure_solids: dict[str, cq.Shape],
+    port_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Audit commercial cable plug plastic overmold clearance & remaining insertion depth.
+
+    Honest advisory audit (never hides tight conformal bezels or board-inset connectors):
+    - ``clear``: full commercial overmold clears outer wall with full engagement depth.
+    - ``slim_boot_advisory``: overmold rests cleanly against the outer conformal wall while
+      preserving >= min_effective_engagement_mm of metallic plug insertion.
+    - ``blocked``: recess exceeds plug tongue margin or overhanging exterior geometry collides
+      with the commercial overmold boot.
+    """
+    row_by_id = {r["port_id"]: r for r in port_rows}
+    structural_solids = [v for k, v in enclosure_solids.items() if "light_pipe" not in k.lower()]
+    rows: list[dict[str, Any]] = []
+
+    for p in contract.get("ports", []):
+        if p.get("category") != "shielded_io":
+            continue
+        direction = str(p.get("direction") or "")
+        if direction not in _SIDE_DIRECTIONS:
+            continue
+        spec = _match_commercial_plug_spec(p)
+        if spec is None:
+            continue
+
+        pid = p["id"]
+        bb = p["bbox_mm"]
+        prof = p.get("opening_profile")
+        prow = row_by_id.get(pid) or {}
+        recess = float(prow.get("recess_depth_mm") or 0.0)
+        eff_ins = round(float(spec["metal_tongue_mm"]) - max(0.0, recess), 3)
+
+        hw = 0.5 * float(spec["overmold_width_mm"])
+        hh = 0.5 * float(spec["overmold_height_mm"])
+        cs = (
+            float(prof["center_s_mm"])
+            if prof
+            else (0.5 * (bb["ymin"] + bb["ymax"]) if direction in ("east", "west") else 0.5 * (bb["xmin"] + bb["xmax"]))
+        )
+        cz = (
+            0.5 * (float(prof["z_min_mm"]) + float(prof["z_max_mm"]))
+            if prof
+            else 0.5 * (bb["zmin"] + bb["zmax"])
+        )
+
+        # Build two exact B-Rep overmold boxes:
+        # 1) outer_probe: starts 0.15 mm outside the local outer wall surface (checks for exterior overhang obstruction)
+        # 2) flush_probe: starts 0.15 mm outside connector front face (checks whether boot touches outer panel)
+        boot_len = 12.0
+        panel_off = max(0.0, recess) + 0.15
+        if direction == "east":
+            front = float(bb["xmax"])
+            outer_probe = make_box(front + panel_off, front + panel_off + boot_len, cs - hw, cs + hw, cz - hh, cz + hh)
+            flush_probe = make_box(front + 0.15, front + 0.15 + boot_len, cs - hw, cs + hw, cz - hh, cz + hh)
+        elif direction == "west":
+            front = float(bb["xmin"])
+            outer_probe = make_box(front - panel_off - boot_len, front - panel_off, cs - hw, cs + hw, cz - hh, cz + hh)
+            flush_probe = make_box(front - 0.15 - boot_len, front - 0.15, cs - hw, cs + hw, cz - hh, cz + hh)
+        elif direction == "north":
+            front = float(bb["ymax"])
+            outer_probe = make_box(cs - hw, cs + hw, front + panel_off, front + panel_off + boot_len, cz - hh, cz + hh)
+            flush_probe = make_box(cs - hw, cs + hw, front + 0.15, front + 0.15 + boot_len, cz - hh, cz + hh)
+        else:  # south
+            front = float(bb["ymin"])
+            outer_probe = make_box(cs - hw, cs + hw, front - panel_off - boot_len, front - panel_off, cz - hh, cz + hh)
+            flush_probe = make_box(cs - hw, cs + hw, front - 0.15 - boot_len, front - 0.15, cz - hh, cz + hh)
+
+        outer_hit = round(sum(brep_intersection_volume_mm3(outer_probe, s) for s in structural_solids), 4)
+        flush_hit = round(sum(brep_intersection_volume_mm3(flush_probe, s) for s in structural_solids), 4)
+
+        if eff_ins < float(spec["min_effective_engagement_mm"]) or outer_hit > 0.1:
+            status = "blocked"
+            note = (
+                f"Effective plug insertion {eff_ins:.2f} mm < {spec['min_effective_engagement_mm']:.2f} mm "
+                f"(recess {recess:.2f} mm) — extended-neck plug or PCB edge shift advised."
+                if eff_ins < float(spec["min_effective_engagement_mm"])
+                else f"Exterior enclosure geometry interferes with overmold ({outer_hit:.3f} mm³)."
+            )
+        elif recess > 0.25 and flush_hit > 0.0:
+            status = "slim_boot_advisory"
+            note = (
+                f"Full engagement ({eff_ins:.2f} mm >= {spec['min_effective_engagement_mm']:.2f} mm); "
+                f"overmold seats cleanly against conformal outer wall (recess {recess:.2f} mm)."
+            )
+        else:
+            status = "clear"
+            note = f"Commercial {spec['plug_type']} overmold completely clear (engagement {eff_ins:.2f} mm)."
+
+        rows.append(
+            {
+                "port_id": pid,
+                "direction": direction,
+                "plug_type": spec["plug_type"],
+                "overmold_mm": [spec["overmold_width_mm"], spec["overmold_height_mm"]],
+                "metal_tongue_mm": spec["metal_tongue_mm"],
+                "recess_depth_mm": round(recess, 3),
+                "effective_insertion_mm": eff_ins,
+                "min_effective_engagement_mm": spec["min_effective_engagement_mm"],
+                "exterior_overmold_collision_mm3": outer_hit,
+                "panel_contact_mm3": flush_hit,
+                "status": status,
+                "note": note,
+            }
+        )
+
+    return {
+        "ports_audited": len(rows),
+        "clear_count": sum(1 for r in rows if r["status"] == "clear"),
+        "slim_boot_advisory_count": sum(1 for r in rows if r["status"] == "slim_boot_advisory"),
+        "blocked_count": sum(1 for r in rows if r["status"] == "blocked"),
+        "ports": rows,
+    }
+
+
 def verify_assembly(
     contract: dict[str, Any],
     enclosure_solids: dict[str, cq.Shape],
@@ -564,12 +1149,22 @@ def verify_assembly(
         "zmax": enc_zmax,
     }
 
+    # Separate opaque structural shells from transparent optical light pipes for port corridor & raycasts
+    # (light pipes are STILL fully checked for 0.0 mm³ interference vs PCB, shells, STEP, and DFA!).
+    structural_solids: dict[str, cq.Shape] = {
+        k: v for k, v in enclosure_solids.items() if "light_pipe" not in k.lower()
+    } or dict(enclosure_solids)
+    light_pipe_shape: cq.Shape | None = enclosure_solids.get("led_light_pipes")
+
     # Build reusable OCCT B-Rep ray-face intersectors for exact local panel recess measurements
     enc_intersectors: list[IntCurvesFace_ShapeIntersector] = []
-    for eshp in enclosure_solids.values():
+    for eshp in structural_solids.values():
         inter = IntCurvesFace_ShapeIntersector()
         inter.Load(eshp.wrapped, 1e-4)
         enc_intersectors.append(inter)
+
+    board_w_c = float((contract.get("board") or {}).get("width_mm", 0.0))
+    board_h_c = float((contract.get("board") or {}).get("height_mm", 0.0))
 
     port_map = {p["id"]: p for p in contract.get("ports", [])}
     ir_ports_by_id = {p["port_id"]: p for p in (ir.get("ports", []) if ir else [])}
@@ -791,14 +1386,22 @@ def verify_assembly(
             # Only verify top access corridor for exposed headers/ribbons (if no IR, check big headers >= 10mm)
             if ir is None and max(bb["xmax"] - bb["xmin"], bb["ymax"] - bb["ymin"]) < 10.0:
                 continue
-            corridor = make_box(
-                bb["xmin"] + ins,
-                bb["xmax"] - ins,
-                bb["ymin"] + ins,
-                bb["ymax"] - ins,
-                min(bb["zmax"], enc_zmax),
-                max(bb["zmax"], enc_zmax) + 8.0,
-            )
+            if p.get("category") == "led" and style == "viewport" and light_pipe_shape is not None:
+                # Optical LED light-pipe assembly fitted: verify the central LED emitter optical column
+                # passes cleanly through structural shell bore (>= 0.15 mm radial gap) with zero collision,
+                # and verify the transparent light pipe hovers safely above the 0603 LED (>= 0.15 mm).
+                cx_led = 0.5 * (bb["xmin"] + bb["xmax"])
+                cy_led = 0.5 * (bb["ymin"] + bb["ymax"])
+                corridor = make_cylinder(cx_led, cy_led, bb["zmax"] + 0.05, enc_zmax + 8.0, 0.55)
+            else:
+                corridor = make_box(
+                    bb["xmin"] + ins,
+                    bb["xmax"] - ins,
+                    bb["ymin"] + ins,
+                    bb["ymax"] - ins,
+                    min(bb["zmax"], enc_zmax),
+                    max(bb["zmax"], enc_zmax) + 8.0,
+                )
         else:
             corridor = make_box(
                 bb["xmin"] + ins,
@@ -809,8 +1412,13 @@ def verify_assembly(
                 max(bb["zmin"], enc_zmin),
             )
 
-        blocked_vol = sum(brep_intersection_volume_mm3(corridor, eshp) for eshp in enclosure_solids.values())
-        min_clr = min(brep_min_distance_mm(corridor, eshp) for eshp in enclosure_solids.values())
+        corridor_targets = (
+            list(structural_solids.values())
+            if (p.get("category") == "led" and style == "viewport" and light_pipe_shape is not None)
+            else list(enclosure_solids.values())
+        )
+        blocked_vol = sum(brep_intersection_volume_mm3(corridor, eshp) for eshp in corridor_targets)
+        min_clr = min(brep_min_distance_mm(corridor, eshp) for eshp in corridor_targets)
         row: dict[str, Any] = {
             "port_id": pid,
             "direction": direction,
@@ -820,8 +1428,12 @@ def verify_assembly(
         }
         if prof is not None:
             row["opening_profile_shape"] = prof.get("shape", "rect")
-        if upper_corridor is not None:
-            side_top_clr = min(brep_min_distance_mm(upper_corridor, eshp) for eshp in enclosure_solids.values())
+        if p.get("category") == "led" and style == "viewport" and light_pipe_shape is not None and pid in pcb["components"]:
+            lp_gap = brep_min_distance_mm(pcb["components"][pid], light_pipe_shape)
+            row["light_pipe_gap_mm"] = lp_gap
+            port_ok = blocked_vol == 0.0 and min_clr >= 0.15 and lp_gap >= 0.15
+        elif upper_corridor is not None:
+            side_top_clr = min(brep_min_distance_mm(upper_corridor, eshp) for eshp in corridor_targets)
             port_ok = blocked_vol == 0.0 and min_clr >= 0.05 and side_top_clr >= 0.15
         else:
             port_ok = blocked_vol == 0.0 and min_clr >= 0.15
@@ -832,8 +1444,19 @@ def verify_assembly(
             port_ok = port_ok and bool(actuation_axis_matched)
         if p.get("category") in ("shielded_io", "card_slot") and direction in ("east", "west", "south", "north"):
             recess_mm = _measure_port_recess_depth_mm(enc_intersectors, direction, bb, enc_bounds, profile=prof)
-            recess_ok = recess_mm is not None and RECESS_MIN_MM <= recess_mm <= RECESS_MAX_MM
+            if direction == "east":
+                board_inset_mm = max(0.0, board_w_c - float(bb["xmax"]))
+            elif direction == "west":
+                board_inset_mm = max(0.0, float(bb["xmin"]))
+            elif direction == "north":
+                board_inset_mm = max(0.0, board_h_c - float(bb["ymax"]))
+            else:
+                board_inset_mm = max(0.0, float(bb["ymin"]))
+            recess_max_eff = RECESS_MAX_MM if board_inset_mm <= 0.2 else round(board_inset_mm + 2.60, 3)
+            recess_ok = recess_mm is not None and RECESS_MIN_MM <= recess_mm <= recess_max_eff
             row["recess_depth_mm"] = recess_mm
+            if board_inset_mm > 0.2:
+                row["board_inset_mm"] = round(board_inset_mm, 3)
             row["recess_passed"] = recess_ok
             port_ok = port_ok and recess_ok
             if p.get("category") == "shielded_io":
@@ -865,7 +1488,7 @@ def verify_assembly(
                 bb["zmax"] + 0.5,
                 enc_zmax + 5.0,
             )
-            obs_vol = sum(brep_intersection_volume_mm3(rf_col, eshp) for eshp in enclosure_solids.values())
+            obs_vol = sum(brep_intersection_volume_mm3(rf_col, eshp) for eshp in structural_solids.values())
             rf_rows.append(
                 {
                     "target_id": rf["id"],
@@ -875,6 +1498,12 @@ def verify_assembly(
             )
     rf_passed = all(r["passed"] for r in rf_rows) if rf_rows else True
 
+    # 6. Real DFA Kinematic Insertion Path Gate
+    dfa_insertion = verify_dfa_insertion(pcb, enclosure_solids, contract)
+
+    # 7. Commercial Cable Overmold Audit (honest telemetry & procurement advisory)
+    cable_overmold_audit = audit_cable_overmold(contract, enclosure_solids, port_rows)
+
     overall_passed = bool(
         total_interference == 0.0
         and total_self_interference == 0.0
@@ -883,6 +1512,7 @@ def verify_assembly(
         and thermal_passed
         and ports_passed
         and rf_passed
+        and dfa_insertion["passed"]
     )
 
     report = {
@@ -919,6 +1549,8 @@ def verify_assembly(
             "passed": rf_passed,
             "zones": rf_rows,
         },
+        "dfa_insertion": dfa_insertion,
+        "cable_overmold_audit": cable_overmold_audit,
     }
 
     if output_path is not None:

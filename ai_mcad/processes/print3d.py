@@ -18,7 +18,9 @@ from typing import Any
 import cadquery as cq
 
 from ..dfm.print3d_dfm import audit_print3d_shape
+from ..drawing_2d import export_engineering_drawing
 from ..geometry import (
+    build_led_light_pipes,
     export_3mf,
     export_step,
     export_stl,
@@ -28,6 +30,7 @@ from ..geometry import (
     make_port_profile_solid,
     make_rounded_box,
     plan_flush_bezel_groups,
+    plan_led_viewport_apertures,
     solid_bbox_mm,
     solid_volume_mm3,
 )
@@ -341,6 +344,9 @@ def build_print3d_enclosure(
     # Collect low conformal side-wall ports (e.g. stadium USB-C / trapezoid Micro-HDMI below split_z)
     # so top_shell drops a flush stepped curtain down to form closed 360° 45°-self-supporting openings.
     low_profiled_by_dir: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
+    # Track all non-profiled rectangular side openings so adjacent stepped curtains never overlap or leave slivers.
+    side_openings_by_dir: dict[str, list[tuple[float, float, float, float]]] = {"east": [], "west": [], "south": [], "north": []}
+    led_viewport_ports_handled = False
 
     for pir in ir.get("ports", []):
         pid = pir["port_id"]
@@ -555,6 +561,7 @@ def build_print3d_enclosure(
                 cut_top = make_box(in_x1 - 1.0, out_x1 + 2.0, y0, y1, split_z - 1.0, z1)
                 top_solid = top_solid.cut(cut_top)
             z_top_eff = z1 if cut_top_applied else split_z + 0.15
+            side_openings_by_dir["east"].append((y0, y1, z0, z_top_eff))
             port_records.append({"port_id": pid, "direction": direction, "opening_y": [round(y0, 3), round(y1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
 
         elif direction == "south":
@@ -569,6 +576,7 @@ def build_print3d_enclosure(
                 cut_top = make_box(x0, x1, out_y0 - 2.0, in_y0 + 1.0, split_z - 1.0, z1)
                 top_solid = top_solid.cut(cut_top)
             z_top_eff = z1 if cut_top_applied else split_z + 0.15
+            side_openings_by_dir["south"].append((x0, x1, z0, z_top_eff))
             port_records.append({"port_id": pid, "direction": direction, "opening_x": [round(x0, 3), round(x1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
 
         elif direction == "north":
@@ -582,6 +590,7 @@ def build_print3d_enclosure(
                 cut_top = make_box(x0, x1, in_y1 - 1.0, out_y1 + 2.0, split_z - 1.0, z1)
                 top_solid = top_solid.cut(cut_top)
             z_top_eff = z1 if cut_top_applied else split_z + 0.15
+            side_openings_by_dir["north"].append((x0, x1, z0, z_top_eff))
             port_records.append({"port_id": pid, "direction": direction, "opening_x": [round(x0, 3), round(x1, 3)], "opening_z": [round(z0, 3), round(z_top_eff, 3)]})
 
         elif direction == "west":
@@ -600,6 +609,7 @@ def build_print3d_enclosure(
                 bot_solid = bot_solid.cut(cut_bot)
                 cut_top = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, split_z - 1.0, z1)
                 top_solid = top_solid.cut(cut_top)
+                side_openings_by_dir["west"].append((y0, y1, z0, z1))
             else:
                 # West top-side port: bottom at 1.45 mm preserves >= 1.30 mm web above bottom card slot;
                 # only notch top_shell when tight ceiling exceeds the seam skirt.
@@ -612,9 +622,13 @@ def build_print3d_enclosure(
                     cut_top = make_box(out_x0 - 2.0, in_x0 + 1.0, y0, y1, split_z - 1.0, z1)
                     top_solid = top_solid.cut(cut_top)
                 z1 = z1 if cut_top_applied else split_z + 0.15
+                side_openings_by_dir["west"].append((y0, y1, z0, z1))
             port_records.append({"port_id": pid, "direction": direction, "opening_y": [round(y0, 3), round(y1, 3)], "opening_z": [round(z0, 3), round(z1, 3)]})
 
         elif direction == "top":
+            if p["category"] == "led" and style == "viewport":
+                led_viewport_ports_handled = True
+                continue
             x0, x1 = bb["xmin"] - clr, bb["xmax"] + clr
             y0, y1 = bb["ymin"] - clr, bb["ymax"] + clr
             x0 = max(in_x0 + 0.25, x0)
@@ -676,9 +690,18 @@ def build_print3d_enclosure(
             w_lo, w_hi = (out_x0, in_x0) if direction == "west" else (in_x1, out_x1)
             c_lo, c_hi = (out_x0 - 2.0, in_x0 + 1.0) if direction == "west" else (in_x1 - 1.0, out_x1 + 2.0)
 
+        neighbors = side_openings_by_dir.get(direction, [])
         for grp in groups:
-            bay_s0 = max(lim_lo, min(it["s0"] for it in grp) - 1.8)
-            bay_s1 = min(lim_hi, max(it["s1"] for it in grp) + 1.8)
+            grp_s0 = min(it["s0"] for it in grp)
+            grp_s1 = max(it["s1"] for it in grp)
+            bay_s0 = max(lim_lo, grp_s0 - 1.8)
+            bay_s1 = min(lim_hi, grp_s1 + 1.8)
+            # Clamp stepped curtain shoulders so they never intrude into any adjacent side port opening.
+            for ns0, ns1, _nz0, _nz1 in neighbors:
+                if ns1 <= grp_s0 + 0.25:
+                    bay_s0 = max(bay_s0, ns1)
+                if ns0 >= grp_s1 - 0.25:
+                    bay_s1 = min(bay_s1, ns0)
             z_split_local = round(
                 0.5 * (max(it["z0"] for it in grp) + min(it["z1"] for it in grp)),
                 3,
@@ -697,6 +720,33 @@ def build_print3d_enclosure(
                 prof_cut = make_port_profile_solid(direction, c_lo, c_hi, it["poly_sz"])
                 bot_solid = bot_solid.cut(prof_cut)
                 top_solid = top_solid.cut(prof_cut)
+                # If a neighboring side port sits within < min_web of this profiled opening, cleanly
+                # merge the unmanufacturable inter-port sliver up to min(z1, neighbor_z1) while keeping
+                # the free-side 45° profile and tight port ceiling intact (0.000 mm² overhang!).
+                for ns0, ns1, nz0, nz1 in neighbors:
+                    bridge_lap = min(1.5, 0.25 * (it["s1"] - it["s0"]))
+                    if 0.0 <= (ns0 - it["s1"]) < min_web:
+                        bs0, bs1 = it["s1"] - bridge_lap, ns0 + 0.05
+                        bz0, bz1 = min(it["z0"], nz0), min(it["z1"], nz1)
+                        if direction in ("south", "north"):
+                            b_bot = make_box(bs0, bs1, c_lo, c_hi, bz0, split_z + lip_h_eff + 2.0)
+                            b_top = make_box(bs0, bs1, c_lo, c_hi, z_split_local - 0.5, bz1)
+                        else:
+                            b_bot = make_box(c_lo, c_hi, bs0, bs1, bz0, split_z + lip_h_eff + 2.0)
+                            b_top = make_box(c_lo, c_hi, bs0, bs1, z_split_local - 0.5, bz1)
+                        bot_solid = bot_solid.cut(b_bot)
+                        top_solid = top_solid.cut(b_top)
+                    elif 0.0 <= (it["s0"] - ns1) < min_web:
+                        bs0, bs1 = ns1 - 0.05, it["s0"] + bridge_lap
+                        bz0, bz1 = min(it["z0"], nz0), min(it["z1"], nz1)
+                        if direction in ("south", "north"):
+                            b_bot = make_box(bs0, bs1, c_lo, c_hi, bz0, split_z + lip_h_eff + 2.0)
+                            b_top = make_box(bs0, bs1, c_lo, c_hi, z_split_local - 0.5, bz1)
+                        else:
+                            b_bot = make_box(c_lo, c_hi, bs0, bs1, bz0, split_z + lip_h_eff + 2.0)
+                            b_top = make_box(c_lo, c_hi, bs0, bs1, z_split_local - 0.5, bz1)
+                        bot_solid = bot_solid.cut(b_bot)
+                        top_solid = top_solid.cut(b_top)
                 port_records.append(
                     {
                         "port_id": it["port_id"],
@@ -719,8 +769,44 @@ def build_print3d_enclosure(
                 {"port_id": pid, "direction": "top", "opening_x": [round(x0, 3), round(x1, 3)], "opening_y": [round(y0, 3), round(y1, 3)]}
             )
 
-    # --- 3b. DYNAMIC STEPPED OUTER I/O BEZEL POCKETS (SUPPORT-FREE, FLUSH ACCESS) ---
+    # --- 3a-opt. PRECISION TOP OPTICAL LED VIEWPORT APERTURES & PC/PMMA LIGHT PIPES ---
     min_wall_req = float((ir.get("dfm_policy") or {}).get("min_wall_thickness_mm", 1.2))
+    led_pipes_shape: cq.Shape | None = None
+    led_pipe_records: list[dict[str, Any]] = []
+    if led_viewport_ports_handled:
+        led_apertures = plan_led_viewport_apertures(
+            contract,
+            min_wall_mm=min_wall_req,
+            min_slot_radius_mm=0.75,
+        )
+        for ap in led_apertures:
+            if ap["kind"] == "circle":
+                cut_led = make_cylinder(ap["cx"], ap["cy"], in_z1 - 1.0, out_z1 + 1.0, ap["radius_mm"])
+            else:
+                cut_led = make_rounded_box(
+                    ap["x0"], ap["x1"], ap["y0"], ap["y1"], in_z1 - 1.0, out_z1 + 1.0, ap["radius_mm"]
+                )
+            top_solid = top_solid.cut(cut_led)
+            top_cutout_zones.append((ap["x0"] - 2.0, ap["x1"] + 2.0, ap["y0"] - 2.0, ap["y1"] + 2.0))
+            for pid in ap["port_ids"]:
+                port_records.append(
+                    {
+                        "port_id": pid,
+                        "direction": "top",
+                        "style": "optical_light_pipe",
+                        "opening_x": [round(ap["x0"], 3), round(ap["x1"], 3)],
+                        "opening_y": [round(ap["y0"], 3), round(ap["y1"], 3)],
+                    }
+                )
+        led_pipes_shape, led_pipe_records = build_led_light_pipes(
+            contract,
+            roof_in_z=in_z1,
+            roof_out_z=out_z1,
+            min_wall_mm=min_wall_req,
+            min_slot_radius_mm=0.75,
+        )
+
+    # --- 3b. DYNAMIC STEPPED OUTER I/O BEZEL POCKETS (SUPPORT-FREE, FLUSH ACCESS) ---
     outer_bounds = {"east": out_x1, "west": out_x0, "south": out_y0, "north": out_y1}
     inner_bounds = {"east": in_x1, "west": in_x0, "south": in_y0, "north": in_y1}
     bezel_groups = plan_flush_bezel_groups(
@@ -834,13 +920,25 @@ def build_print3d_enclosure(
     }
 
     # --- 6. EXPORTS ---
+    solids_dict: dict[str, cq.Shape] = {
+        "bottom_shell": bot_solid,
+        "top_shell": top_solid,
+    }
+    if led_pipes_shape is not None:
+        solids_dict["led_light_pipes"] = led_pipes_shape
+
     artifacts: dict[str, str] = {}
+    drawing_meta: dict[str, Any] = {}
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         artifacts["bottom_step"] = str(export_step(bot_solid, out / "bottom_shell.step"))
         artifacts["top_step"] = str(export_step(top_solid, out / "top_shell.step"))
-        asm = cq.Compound.makeCompound([bot_solid, top_solid])
+        asm_parts = [bot_solid, top_solid]
+        if led_pipes_shape is not None:
+            artifacts["led_light_pipes_step"] = str(export_step(led_pipes_shape, out / "led_light_pipes.step"))
+            asm_parts.append(led_pipes_shape)
+        asm = cq.Compound.makeCompound(asm_parts)
         artifacts["assembly_step"] = str(export_step(asm, out / "enclosure_3dprint_assembly.step"))
         artifacts["bottom_stl"] = str(export_stl(bot_solid, out / "bottom_shell.stl"))
         artifacts["top_stl"] = str(export_stl(top_solid, out / "top_shell.stl"))
@@ -850,6 +948,9 @@ def build_print3d_enclosure(
         dfm_file = out / "dfm_report.json"
         dfm_file.write_text(json.dumps(dfm_combined, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         artifacts["dfm_report"] = str(dfm_file)
+        drawing_meta = export_engineering_drawing(solids_dict, contract, dfm_combined, ir["process"], out)
+        artifacts["engineering_drawing_svg"] = drawing_meta["svg_path"]
+        artifacts["engineering_drawing_dxf"] = drawing_meta["dxf_path"]
 
     density = float((ir.get("material") or {}).get("density_g_cm3", 1.27))
     vol_bot = solid_volume_mm3(bot_solid)
@@ -857,10 +958,7 @@ def build_print3d_enclosure(
 
     return {
         "process": ir["process"],
-        "solids": {
-            "bottom_shell": bot_solid,
-            "top_shell": top_solid,
-        },
+        "solids": solids_dict,
         "metrics": {
             "bottom_volume_mm3": round(vol_bot, 2),
             "top_volume_mm3": round(vol_top, 2),
@@ -870,6 +968,8 @@ def build_print3d_enclosure(
             "vent_slots_count": vent_slots_built,
             "ports_processed": len(port_records),
             "flush_bezel_pockets": bezel_records,
+            "led_light_pipes": led_pipe_records,
+            "engineering_drawing": drawing_meta,
         },
         "ports": port_records,
         "dfm": dfm_combined,

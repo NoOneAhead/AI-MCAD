@@ -6,9 +6,9 @@ import copy
 
 import cadquery as cq
 
-from ai_mcad.assembly_verify import verify_assembly
+from ai_mcad.assembly_verify import audit_cable_overmold, verify_assembly, verify_dfa_insertion
 from ai_mcad.contract import compute_contract_sha256
-from ai_mcad.geometry import make_box
+from ai_mcad.geometry import build_pcb_brep, make_box
 from ai_mcad.ir import propose_enclosure_ir
 from ai_mcad.processes.cnc import build_cnc_enclosure
 from ai_mcad.processes.print3d import build_print3d_enclosure
@@ -314,3 +314,85 @@ def test_cantilever_button_missing_frontal_plunger_rejected_negative(rpi5_contra
     assert sw_row["passed"] is False
     assert ver["port_clearances"]["passed"] is False
     assert ver["passed"] is False
+
+
+def test_dfa_insertion_positive_and_cable_overmold_audit(rpi5_contract):
+    # 1. RPi5 3+2 CNC top armor must pass genuine DFA insertion via slide_and_drop (0.0 mm³ every pose)
+    ir_cnc = propose_enclosure_ir(rpi5_contract, "cnc_3axis")
+    res_cnc = build_cnc_enclosure(rpi5_contract, ir_cnc)
+    ver_cnc = verify_assembly(rpi5_contract, res_cnc["solids"], ir=ir_cnc, companion_step_path="")
+    assert ver_cnc["passed"] is True
+    assert ver_cnc["dfa_insertion"]["passed"] is True
+    shells = {s["part"]: s for s in ver_cnc["dfa_insertion"]["shells"]}
+    assert shells["cnc_top_armor"]["insertable"] is True
+    assert shells["cnc_top_armor"]["insertion_mode"] in ("vertical_drop", "slide_and_drop", "tilted_slide_in")
+    assert shells["cnc_top_armor"]["max_interference_mm3"] == 0.0
+    assert shells["cnc_bottom_base"]["insertable"] is True
+    assert shells["led_light_pipes"]["insertable"] is True
+
+    # 2. Cable overmold audit must honestly classify all 6 RPi5 shielded I/O ports
+    co = ver_cnc["cable_overmold_audit"]
+    assert co["ports_audited"] == 6
+    assert co["blocked_count"] == 0
+    assert co["clear_count"] == 3  # East RJ45 + 2x USB-A protruding flush
+    assert co["slim_boot_advisory_count"] == 3  # South USB-C + 2x Micro-HDMI tight conformal bezel
+    by_pid = {r["port_id"]: r for r in co["ports"]}
+    assert by_pid["J_ETH"]["status"] == "clear"
+    assert by_pid["J_USBC"]["status"] == "slim_boot_advisory"
+    assert by_pid["J_USBC"]["effective_insertion_mm"] >= by_pid["J_USBC"]["min_effective_engagement_mm"]
+
+    # 3. RPi5 3D print bottom_shell must pass real angled tilted_slide_in (J_SD West engagement)
+    ir_p3 = propose_enclosure_ir(rpi5_contract, "fdm_3d_print")
+    res_p3 = build_print3d_enclosure(rpi5_contract, ir_p3)
+    ver_p3 = verify_assembly(rpi5_contract, res_p3["solids"], ir=ir_p3, companion_step_path="")
+    assert ver_p3["dfa_insertion"]["passed"] is True
+    p3_shells = {s["part"]: s for s in ver_p3["dfa_insertion"]["shells"]}
+    assert p3_shells["bottom_shell"]["insertion_mode"] == "tilted_slide_in"
+    assert p3_shells["bottom_shell"]["tilt_deg"] > 0.0
+
+
+def test_dfa_insertion_rejects_opposing_closed_walls_trapped_pcb_negative():
+    # Minimal synthetic PCB (40x30x1.6 mm) with deep protruding connectors (+3.0 mm) on BOTH East and West edges
+    synth_contract = {
+        "source": {"board_name": "synthetic-trapped-dfa-test", "design_sha256": "0" * 64},
+        "contract_sha256": "1" * 64,
+        "board": {"width_mm": 40.0, "height_mm": 30.0, "thickness_mm": 1.6, "component_count": 2},
+        "mounting_holes": [],
+        "components": [
+            {
+                "id": "J_WEST",
+                "bbox_mm": {"xmin": -3.0, "xmax": 4.0, "ymin": 10.0, "ymax": 20.0, "zmin": 1.6, "zmax": 6.0},
+            },
+            {
+                "id": "J_EAST",
+                "bbox_mm": {"xmin": 36.0, "xmax": 43.0, "ymin": 10.0, "ymax": 20.0, "zmin": 1.6, "zmax": 6.0},
+            },
+        ],
+        "ports": [],
+        "rf_keepouts": [],
+    }
+    pcb = build_pcb_brep(synth_contract)
+
+    # Build a single rigid unibody top cover with closed holes on BOTH West and East walls
+    # (0.0 mm³ static collision, yet physically impossible to drop, slide, or tilt-insert the PCB!)
+    outer = make_box(-2.5, 42.5, -2.5, 32.5, -1.0, 11.0)
+    cavity = make_box(-0.3, 40.3, -0.3, 30.3, -2.0, 9.0)
+    west_hole = make_box(-4.0, 0.2, 9.6, 20.4, 1.3, 6.4)
+    east_hole = make_box(39.8, 44.0, 9.6, 20.4, 1.3, 6.4)
+    trapped_cover = outer.cut(cavity).cut(west_hole).cut(east_hole)
+
+    # Confirm static pose has 0.000 mm³ collision (so failure is 100% kinematic DFA, not static overlap!)
+    static_ver = verify_assembly(
+        synth_contract, {"trapped_top_cover": trapped_cover}, ir=None, companion_step_path=""
+    )
+    assert static_ver["interference_volume_mm3"] == 0.0
+    assert static_ver["dfa_insertion"]["passed"] is False
+    assert static_ver["dfa_insertion"]["shells"][0]["insertable"] is False
+    assert static_ver["dfa_insertion"]["shells"][0]["insertion_mode"] == "blocked"
+    assert static_ver["passed"] is False
+
+    # Direct verify_dfa_insertion API also reports blocked
+    dfa_direct = verify_dfa_insertion(pcb, {"trapped_top_cover": trapped_cover}, synth_contract)
+    assert dfa_direct["passed"] is False
+    assert dfa_direct["shells"][0]["insertable"] is False
+

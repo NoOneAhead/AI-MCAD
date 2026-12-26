@@ -74,11 +74,26 @@ def _pcb_part_material(comp: dict[str, Any]) -> tuple[list[float], float, float,
 def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
     """Return PBR material properties & explode vector for an enclosure part."""
     name_l = part_name.lower()
+    if "light_pipe" in name_l:
+        return {
+            "color": [0.84, 0.95, 1.00],
+            "emissive": [0.10, 0.17, 0.22],
+            "metalness": 0.04,
+            "roughness": 0.08,
+            "alpha": 0.48,
+            "is_optical": True,
+            "explode_z": 16.0,
+            "is_shell": True,
+            "label": "PC/PMMA Optical LED Light Pipes",
+        }
     if "standoff" in name_l:
         return {
             "color": [0.82, 0.68, 0.30],
+            "emissive": [0.0, 0.0, 0.0],
             "metalness": 0.90,
             "roughness": 0.25,
+            "alpha": 1.0,
+            "is_optical": False,
             "explode_z": -10.0,
             "is_shell": True,
             "label": "M2.5 PEM/Brass Standoffs",
@@ -87,8 +102,11 @@ def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
     if process.endswith("3d_print"):
         return {
             "color": [0.22, 0.27, 0.34] if is_top else [0.15, 0.20, 0.26],
+            "emissive": [0.0, 0.0, 0.0],
             "metalness": 0.06,
             "roughness": 0.58,
+            "alpha": 1.0,
+            "is_optical": False,
             "explode_z": 24.0 if is_top else -18.0,
             "is_shell": True,
             "label": "3D Print Top Shell (PETG-CF)" if is_top else "3D Print Bottom Shell (PETG-CF)",
@@ -96,8 +114,11 @@ def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
     if process == "cnc_3axis":
         return {
             "color": [0.46, 0.50, 0.56] if is_top else [0.68, 0.72, 0.77],
+            "emissive": [0.0, 0.0, 0.0],
             "metalness": 0.88,
             "roughness": 0.26 if is_top else 0.22,
+            "alpha": 1.0,
+            "is_optical": False,
             "explode_z": 26.0 if is_top else -18.0,
             "is_shell": True,
             "label": "CNC 6061-T6 Thermal Armor (Top)" if is_top else "CNC 6061-T6 Baseplate (Bottom)",
@@ -105,8 +126,11 @@ def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
     # sheet_metal
     return {
         "color": [0.34, 0.40, 0.48] if is_top else [0.76, 0.79, 0.83],
+        "emissive": [0.0, 0.0, 0.0],
         "metalness": 0.84,
         "roughness": 0.30 if is_top else 0.24,
+        "alpha": 1.0,
+        "is_optical": False,
         "explode_z": 26.0 if is_top else -20.0,
         "is_shell": True,
         "label": "5052 Al Folded Top Cover (1.0 mm)" if is_top else "5052 Al Folded Base Tray (1.0 mm)",
@@ -477,6 +501,12 @@ def format_port_label(port: dict[str, Any]) -> tuple[str, str]:
     if "JTAG" in tokens:
         return f"{pid} · JTAG", "bus"
 
+    if "PHOENIX" in combined or "TERMINAL" in combined:
+        return f"{pid} · Terminal Block", "io"
+
+    if "JST" in tokens or "JST_" in combined:
+        return f"{pid} · JST Header", "bus"
+
     return f"{pid} ({cat})", "generic"
 
 
@@ -630,7 +660,9 @@ def build_webgl_viewer(
                     "color": st["color"],
                     "metalness": st["metalness"],
                     "roughness": st["roughness"],
-                    "emissive": [0.0, 0.0, 0.0],
+                    "emissive": st.get("emissive", [0.0, 0.0, 0.0]),
+                    "alpha": float(st.get("alpha", 1.0)),
+                    "is_optical": bool(st.get("is_optical", False)),
                     "explode_z": st["explode_z"],
                     "is_shell": st["is_shell"],
                     **enc,
@@ -1333,6 +1365,8 @@ function uploadMesh(item) {
     emissive: item.emissive || [0, 0, 0],
     metalness: item.metalness,
     roughness: item.roughness,
+    alpha: item.alpha !== undefined ? item.alpha : 1.0,
+    isOptical: !!item.is_optical,
     explodeZ: item.explode_z || 0,
     isShell: !!item.is_shell,
     count: item.vertex_count,
@@ -1649,8 +1683,21 @@ function updateInfoPanels() {
       rows.push([`导热垫间隙 ${ti.target_id}`, `<span class="${ti.passed ? "badge-pass" : "badge-fail"}">${ti.measured_gap_mm?.toFixed(3)} mm</span>`]);
     }
   }
-  if (v.rf_keepout && v.rf_keepout.applicable) {
-    rows.push(["RF 窗口避让 (U_WIFI)", v.rf_keepout.passed ? '<span class="badge-pass">0.000 mm³ 遮挡</span>' : '<span class="badge-fail">BLOCKED</span>']);
+  if (v.rf_keepout && v.rf_keepout.applicable && v.rf_keepout.zones && v.rf_keepout.zones.length) {
+    rows.push(["RF 窗口避让", v.rf_keepout.passed ? '<span class="badge-pass">0.000 mm³ 遮挡</span>' : '<span class="badge-fail">BLOCKED</span>']);
+  }
+  if (v.dfa_insertion) {
+    const dfa = v.dfa_insertion;
+    const modes = (dfa.shells || []).map(s => `${s.insertion_mode}${s.tilt_deg ? " " + s.tilt_deg + "°" : ""}`);
+    const uniqModes = [...new Set(modes)].join(" / ");
+    rows.push(["DFA 装机路径校验", `<span class="${dfa.passed ? "badge-pass" : "badge-fail"}">${dfa.passed ? "PASS" : "BLOCKED"} (${uniqModes})</span>`]);
+  }
+  if (v.cable_overmold_audit && v.cable_overmold_audit.ports_audited > 0) {
+    const co = v.cable_overmold_audit;
+    rows.push(["线缆插头握柄审计", `${co.clear_count} clear · ${co.slim_boot_advisory_count} slim · ${co.blocked_count} adv`]);
+  }
+  if (Array.isArray(m.led_light_pipes) && m.led_light_pipes.length) {
+    rows.push(["LED 透明导光柱", `<span class="badge-pass">${m.led_light_pipes.length}× PC/PMMA 零干涉</span>`]);
   }
   if (m.k_factor !== undefined) {
     rows.push(["K-Factor / BA(90°)", `${m.k_factor} / ${m.bend_allowance_90_mm} mm`]);
@@ -1891,23 +1938,28 @@ function render() {
     gl.drawArrays(gl.LINES, 0, gridGeo.count);
     gl.uniform1f(loc.uIsGrid, 0.0);
 
-    // 2. Opaque pass: PCB 75 components (+ opaque shells when opacity >= 0.99)
+    // 2. Opaque pass: PCB components (+ opaque structural shells when opacity >= 0.99)
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     if (state.showPcb) {
       for (const m of pcbGpuMeshes) drawMesh(m, 1.0, state.explode);
     }
     const activeShells = procGpuMeshes[state.activeProc] || [];
+    const opticalShells = activeShells.filter(m => m.isOptical);
+    const opaqueShells = activeShells.filter(m => !m.isOptical);
     if (state.showShell && state.opacity >= 0.99) {
-      for (const m of activeShells) drawMesh(m, 1.0, state.explode);
+      for (const m of opaqueShells) drawMesh(m, 1.0, state.explode);
     }
 
-    // 3. Transparent pass: X-ray translucent enclosure shells (depth test ON, depth write OFF)
-    if (state.showShell && state.opacity < 0.99) {
+    // 3. Transparent pass: X-ray translucent structural shells + crystal-clear optical LED light pipes
+    if (state.showShell && (state.opacity < 0.99 || opticalShells.length > 0)) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      for (const m of activeShells) drawMesh(m, state.opacity, state.explode);
+      if (state.opacity < 0.99) {
+        for (const m of opaqueShells) drawMesh(m, state.opacity, state.explode);
+      }
+      for (const m of opticalShells) drawMesh(m, Math.min(m.alpha, Math.max(0.28, state.opacity)), state.explode);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
     }

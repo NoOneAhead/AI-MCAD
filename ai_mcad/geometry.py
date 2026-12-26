@@ -448,6 +448,210 @@ def build_pcb_brep(contract: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def plan_led_viewport_apertures(
+    contract: dict[str, Any],
+    *,
+    min_wall_mm: float = 1.2,
+    min_slot_radius_mm: float = 0.75,
+    stem_radius_mm: float = 0.60,
+    radial_gap_mm: float = 0.15,
+) -> list[dict[str, Any]]:
+    """Plan precision top-roof optical viewport apertures for all top-mounted LED ports.
+
+    Board- and refdes-agnostic:
+    - Well-separated LEDs (center spacing >= 2 * r_bore + min_wall_mm + 0.15) receive crisp
+      individual circular drilled bores of radius ``r_bore = stem_radius_mm + radial_gap_mm``
+      (exact 0.15 mm radial clearance around cylindrical light-pipe stems).
+    - Tightly spaced LED pairs (such as dual-status LEDs < 3.0 mm apart) merge cleanly into a
+      single rounded-stadium aperture with corner radius ``max(r_bore, min_slot_radius_mm)``
+      so neither thin inter-hole webs nor undersized CNC endmill corners ever occur.
+    """
+    top_leds = [
+        p
+        for p in contract.get("ports", [])
+        if p.get("category") == "led" and p.get("direction") == "top" and p.get("side", "top") == "top"
+    ]
+    if not top_leds:
+        return []
+
+    r_bore = round(float(stem_radius_mm) + float(radial_gap_mm), 4)
+    merge_dist = 2.0 * r_bore + float(min_wall_mm) + 0.15
+
+    nodes: list[dict[str, Any]] = []
+    for p in top_leds:
+        bb = p["bbox_mm"]
+        cx = 0.5 * (float(bb["xmin"]) + float(bb["xmax"]))
+        cy = 0.5 * (float(bb["ymin"]) + float(bb["ymax"]))
+        nodes.append({"id": p["id"], "cx": cx, "cy": cy, "zmax": float(bb["zmax"]), "bb": bb})
+
+    clusters: list[list[dict[str, Any]]] = []
+    for nd in nodes:
+        placed = False
+        for cl in clusters:
+            if any(math.hypot(nd["cx"] - o["cx"], nd["cy"] - o["cy"]) < merge_dist for o in cl):
+                cl.append(nd)
+                placed = True
+                break
+        if not placed:
+            clusters.append([nd])
+
+    apertures: list[dict[str, Any]] = []
+    for cl in clusters:
+        if len(cl) == 1:
+            nd = cl[0]
+            apertures.append(
+                {
+                    "kind": "circle",
+                    "port_ids": [nd["id"]],
+                    "leds": cl,
+                    "cx": nd["cx"],
+                    "cy": nd["cy"],
+                    "radius_mm": r_bore,
+                    "x0": nd["cx"] - r_bore,
+                    "x1": nd["cx"] + r_bore,
+                    "y0": nd["cy"] - r_bore,
+                    "y1": nd["cy"] + r_bore,
+                }
+            )
+        else:
+            r_slot = round(max(r_bore, float(min_slot_radius_mm)), 4)
+            min_cx = min(nd["cx"] for nd in cl)
+            max_cx = max(nd["cx"] for nd in cl)
+            min_cy = min(nd["cy"] for nd in cl)
+            max_cy = max(nd["cy"] for nd in cl)
+            # Ensure rounded-box width and height exceed 2 * r_slot + 0.10 mm so OCCT fillet is exact
+            x0, x1 = min_cx - r_slot, max_cx + r_slot
+            y0, y1 = min_cy - r_slot, max_cy + r_slot
+            if (x1 - x0) < 2.0 * r_slot + 0.10:
+                mid_x = 0.5 * (x0 + x1)
+                x0, x1 = mid_x - (r_slot + 0.05), mid_x + (r_slot + 0.05)
+            if (y1 - y0) < 2.0 * r_slot + 0.10:
+                mid_y = 0.5 * (y0 + y1)
+                y0, y1 = mid_y - (r_slot + 0.05), mid_y + (r_slot + 0.05)
+            apertures.append(
+                {
+                    "kind": "stadium",
+                    "port_ids": [nd["id"] for nd in cl],
+                    "leds": cl,
+                    "radius_mm": r_slot,
+                    "x0": x0,
+                    "x1": x1,
+                    "y0": y0,
+                    "y1": y1,
+                }
+            )
+    return apertures
+
+
+def build_led_light_pipes(
+    contract: dict[str, Any],
+    roof_in_z: float,
+    roof_out_z: float,
+    *,
+    min_wall_mm: float = 1.2,
+    min_slot_radius_mm: float = 0.75,
+    led_clearance_above_mm: float = 0.35,
+    top_protrusion_mm: float = 0.10,
+    stem_radius_mm: float = 0.60,
+    radial_gap_mm: float = 0.15,
+    flange_gap_below_roof_mm: float = 0.15,
+) -> tuple[cq.Shape | None, list[dict[str, Any]]]:
+    """Build transparent PC/PMMA optical light pipes for all top-mounted LED ports.
+
+    Each light pipe hovers ``led_clearance_above_mm`` (default 0.35 mm) above the 0603 LED top face,
+    rises cleanly through its matching roof viewport aperture with exact ``radial_gap_mm`` (0.15 mm)
+    radial clearance, terminates ``top_protrusion_mm`` (+0.10 mm) flush-proud above the enclosure roof,
+    and integrates an internal anti-fallout retention shoulder strictly below ``roof_in_z - 0.15 mm``.
+    """
+    apertures = plan_led_viewport_apertures(
+        contract,
+        min_wall_mm=min_wall_mm,
+        min_slot_radius_mm=min_slot_radius_mm,
+        stem_radius_mm=stem_radius_mm,
+        radial_gap_mm=radial_gap_mm,
+    )
+    if not apertures:
+        return None, []
+
+    z_top = round(float(roof_out_z) + float(top_protrusion_mm), 4)
+    z_flange_hi = round(float(roof_in_z) - float(flange_gap_below_roof_mm), 4)
+    z_flange_lo = round(z_flange_hi - 0.90, 4)
+
+    pipe_solids: list[cq.Solid] = []
+    records: list[dict[str, Any]] = []
+
+    for ap in apertures:
+        leds = ap["leds"]
+        max_led_z_bot = max(round(nd["zmax"] + float(led_clearance_above_mm), 4) for nd in leds)
+        if z_top <= max_led_z_bot + 0.3:
+            continue
+        fl_lo = max(max_led_z_bot + 0.25, z_flange_lo)
+
+        if ap["kind"] == "circle":
+            nd = leds[0]
+            z_bot = round(nd["zmax"] + float(led_clearance_above_mm), 4)
+            cx, cy = nd["cx"], nd["cy"]
+            cl_solid = make_cylinder(cx, cy, z_bot, z_top, stem_radius_mm)
+            if z_flange_hi - fl_lo >= 0.30:
+                collar = make_cylinder(cx, cy, fl_lo, z_flange_hi, ap["radius_mm"] + 0.75)
+                cl_solid = cl_solid.fuse(collar)
+            pipe_solids.append(cl_solid)
+            records.append(
+                {
+                    "port_id": nd["id"],
+                    "aperture_kind": "circle",
+                    "center_xy_mm": [round(cx, 3), round(cy, 3)],
+                    "z_mm": [z_bot, z_top],
+                    "stem_diameter_mm": round(2.0 * stem_radius_mm, 3),
+                    "bore_diameter_mm": round(2.0 * ap["radius_mm"], 3),
+                    "radial_clearance_mm": radial_gap_mm,
+                    "gap_above_led_mm": led_clearance_above_mm,
+                }
+            )
+        else:
+            # Dual/clustered optical light pipe: individual collector stems above each 0603 LED,
+            # internal anti-fallout retention shoulder, and conformal top optical lens bar clearing
+            # the roof stadium aperture by exact radial_gap_mm (0.15 mm) on all sides.
+            cl_solid: cq.Solid | None = None
+            for nd in leds:
+                z_bot = round(nd["zmax"] + float(led_clearance_above_mm), 4)
+                stem = make_cylinder(nd["cx"], nd["cy"], z_bot, z_flange_hi, stem_radius_mm)
+                cl_solid = stem if cl_solid is None else cl_solid.fuse(stem)
+                records.append(
+                    {
+                        "port_id": nd["id"],
+                        "aperture_kind": "stadium",
+                        "center_xy_mm": [round(nd["cx"], 3), round(nd["cy"], 3)],
+                        "z_mm": [z_bot, z_top],
+                        "stem_diameter_mm": round(2.0 * stem_radius_mm, 3),
+                        "radial_clearance_mm": radial_gap_mm,
+                        "gap_above_led_mm": led_clearance_above_mm,
+                    }
+                )
+            assert cl_solid is not None
+            lens_x0 = ap["x0"] + radial_gap_mm
+            lens_x1 = ap["x1"] - radial_gap_mm
+            lens_y0 = ap["y0"] + radial_gap_mm
+            lens_y1 = ap["y1"] - radial_gap_mm
+            lens_r = max(0.35, min(ap["radius_mm"] - radial_gap_mm, 0.45 * (lens_x1 - lens_x0), 0.45 * (lens_y1 - lens_y0)))
+            lens_head = make_rounded_box(lens_x0, lens_x1, lens_y0, lens_y1, fl_lo, z_top, lens_r)
+            cl_solid = cl_solid.fuse(lens_head)
+
+            if z_flange_hi - fl_lo >= 0.30:
+                fl_pad = 0.75
+                col_x0, col_x1 = ap["x0"] - fl_pad, ap["x1"] + fl_pad
+                col_y0, col_y1 = ap["y0"] - fl_pad, ap["y1"] + fl_pad
+                col_r = min(ap["radius_mm"] + 0.4, 0.45 * (col_x1 - col_x0), 0.45 * (col_y1 - col_y0))
+                collar = make_rounded_box(col_x0, col_x1, col_y0, col_y1, fl_lo, z_flange_hi, col_r)
+                cl_solid = cl_solid.fuse(collar)
+            pipe_solids.append(cl_solid)
+
+    if not pipe_solids:
+        return None, []
+    result: cq.Shape = pipe_solids[0] if len(pipe_solids) == 1 else cq.Compound.makeCompound(pipe_solids)
+    return result, records
+
+
 def plan_flush_bezel_groups(
     contract: dict[str, Any],
     ir: dict[str, Any],
@@ -484,8 +688,12 @@ def plan_flush_bezel_groups(
         prof = p.get("opening_profile")
         clr = float(pir.get("clearance_mm", 0.8))
         sign = 1.0 if direction in ("east", "north") else -1.0
+        board = contract.get("board") or {}
+        bw_c = float(board.get("width_mm", 0.0))
+        bh_c = float(board.get("height_mm", 0.0))
         if direction == "east":
             front = float(bb["xmax"])
+            board_inset = max(0.0, bw_c - front)
             s0, s1 = (
                 (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
                 if prof
@@ -493,6 +701,7 @@ def plan_flush_bezel_groups(
             )
         elif direction == "west":
             front = float(bb["xmin"])
+            board_inset = max(0.0, front)
             s0, s1 = (
                 (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
                 if prof
@@ -500,6 +709,7 @@ def plan_flush_bezel_groups(
             )
         elif direction == "north":
             front = float(bb["ymax"])
+            board_inset = max(0.0, bh_c - front)
             s0, s1 = (
                 (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
                 if prof
@@ -507,6 +717,7 @@ def plan_flush_bezel_groups(
             )
         else:
             front = float(bb["ymin"])
+            board_inset = max(0.0, front)
             s0, s1 = (
                 (float(prof["s_min_mm"]) - clr, float(prof["s_max_mm"]) + clr)
                 if prof
@@ -514,7 +725,12 @@ def plan_flush_bezel_groups(
             )
 
         recess = sign * (outer_bounds[direction] - front)
-        if recess <= trigger_recess_mm + 1e-6:
+        # Only carve outer bezel pockets / inset tabs when the enclosure wall itself sits far
+        # outside the board edge (not when a connector is recessed inward inside the PCB outline).
+        if board_inset > 0.2:
+            if (recess - board_inset) <= 2.60 + 1e-6:
+                continue
+        elif recess <= trigger_recess_mm + 1e-6:
             continue
 
         candidates_by_dir[direction].append(

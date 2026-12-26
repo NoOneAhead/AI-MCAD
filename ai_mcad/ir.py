@@ -49,17 +49,27 @@ def validate_ir(ir: dict[str, Any], contract: dict[str, Any] | None = None) -> l
 
 def _default_ports_ir(contract: dict[str, Any], process: str) -> list[dict[str, Any]]:
     ports_ir: list[dict[str, Any]] = []
+    max_top_z = float((contract.get("height_limits") or {}).get("max_top_z_mm", 20.0))
+    top_clr_default = 5.0 if process == "sheet_metal" else 1.6
     for p in contract.get("ports", []):
         cat = p["category"]
         direction = p["direction"]
         clearance = float(p.get("recommended_clearance_mm", 0.8))
-        is_large_top_header = (
+        combined_u = f"{p.get('id', '')} {p.get('package_kind', '')} {p.get('mpn', '')}".upper()
+        is_exposed_top_header = (
             cat == "header"
             and direction == "top"
-            and (p["opening_size_mm"][0] >= 15.0 or p["opening_size_mm"][1] >= 15.0)
+            and (
+                p["opening_size_mm"][0] >= 15.0
+                or p["opening_size_mm"][1] >= 15.0
+                or any(tok in combined_u for tok in ("SWD", "JTAG", "DEBUG", "PROG"))
+                or (float(p["bbox_mm"]["zmax"]) + 4.5 > max_top_z + top_clr_default)
+            )
         )
-        if is_large_top_header:
-            clearance = 1.2
+        if is_exposed_top_header:
+            clearance = 1.2 if max(p["opening_size_mm"]) >= 15.0 else 0.9
+        elif cat == "header" and direction in ("east", "west", "north", "south"):
+            clearance = 0.50
         elif cat == "shielded_io":
             prof = p.get("opening_profile") or {}
             if process == "cnc_3axis":
@@ -77,9 +87,10 @@ def _default_ports_ir(contract: dict[str, Any], process: str) -> list[dict[str, 
         elif cat == "ribbon_fpc" and direction == "top":
             style = "ribbon_slot"
         elif cat == "header" and direction == "top":
-            # Expose large external headers (e.g. 40-pin GPIO); compact internal JST headers
-            # remain covered inside the enclosure with verified vertical mating plug clearance.
-            if is_large_top_header:
+            # Expose large external headers (e.g. 40-pin GPIO), debug/SWD headers, or tall pin
+            # headers that cannot fit a 4.5 mm internal plug under the roof; compact low-profile
+            # internal JST headers remain covered with verified vertical mating plug clearance.
+            if is_exposed_top_header:
                 style = "header_slot"
             else:
                 style = "internal_clearance"

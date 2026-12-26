@@ -72,19 +72,27 @@ def run_rpi5_benchmark(
             "interference_volume_mm3": ver["interference_volume_mm3"],
             "self_interference_volume_mm3": ver["self_interference_volume_mm3"],
             "companion_step_passed": (ver.get("companion_step_verification") or {}).get("passed"),
+            "companion_step_solids": (ver.get("companion_step_verification") or {}).get("step_solid_count"),
+            "companion_step_interference_mm3": (ver.get("companion_step_verification") or {}).get("interference_volume_mm3"),
             "max_coaxiality_mm": ver["mounting_coaxiality"]["max_eccentricity_mm"],
             "thermal_pad_gaps": ver["thermal_pad_gaps"]["interfaces"],
             "ports_passed": ver["port_clearances"]["passed"],
             "rf_keepout_passed": ver["rf_keepout"]["passed"],
+            "dfa_insertion": ver["dfa_insertion"],
+            "cable_overmold_audit": ver["cable_overmold_audit"],
+            "led_light_pipes": res["metrics"].get("led_light_pipes", []),
             "mass_g": res["metrics"]["total_mass_g"],
             "artifacts": res["artifacts"],
         }
+        dfa_str = "PASS" if ver["dfa_insertion"]["passed"] else "FAIL"
+        co_sum = ver["cable_overmold_audit"]
         print(
             f"[2/4] {proc_key:13s} | DFM={str(res['dfm']['passed']):5s} | ASM={str(ver['passed']):5s} | "
-            f"Interf={ver['interference_volume_mm3']:.4f} mm3 | "
+            f"DFA={dfa_str} | Interf={ver['interference_volume_mm3']:.4f} mm3 | "
             f"STEP={ver['companion_step_verification']['interference_volume_mm3'] if ver.get('companion_step_verification') else 'N/A'} mm3 | "
             f"Coax={ver['mounting_coaxiality']['max_eccentricity_mm']:.4f} mm | "
             f"Ports={ver['port_clearances']['passed']} | RF={ver['rf_keepout']['passed']} | "
+            f"Overmold={co_sum['clear_count']}c/{co_sum['slim_boot_advisory_count']}s/{co_sum['blocked_count']}b | "
             f"Mass={res['metrics']['total_mass_g']} g"
         )
         if not res["dfm"]["passed"]:
@@ -97,6 +105,8 @@ def run_rpi5_benchmark(
                 print(f"    COLLISIONS: {ver['collisions']}")
             if ver["self_collisions"]:
                 print(f"    SELF COLLISIONS: {ver['self_collisions']}")
+            if not ver["dfa_insertion"]["passed"]:
+                print(f"    DFA FAIL: {ver['dfa_insertion']}")
             bad_ports = [p for p in ver["port_clearances"]["ports"] if not p["passed"]]
             if bad_ports:
                 print(f"    BAD PORTS: {bad_ports}")

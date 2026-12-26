@@ -22,6 +22,7 @@ from shapely.geometry import Point, Polygon, box as sbox
 from shapely.ops import unary_union
 
 from ..dfm.sheet_metal_dfm import audit_sheet_metal_flat_pattern
+from ..drawing_2d import export_engineering_drawing
 from ..geometry import (
     export_step,
     make_box,
@@ -752,9 +753,9 @@ def build_sheet_metal_enclosure(
                 if direction in ("east", "west")
                 else (bb["xmin"] - clr, bb["xmax"] + clr)
             )
-            z0 = max(cov_flange_bot + 1.8, bb["zmin"] - 0.5)
+            z0 = max(bt - 0.05, bb["zmin"] - 0.25)
             z1 = min(cov_z_outer - ossb - 3.2, bb["zmax"] + clr)
-            if z0 - cov_flange_bot < 2.2:
+            if z0 - cov_flange_bot < 1.52:
                 z0 = cov_flange_bot - 0.5
             raw_side_cov[direction].append((pid, s0, s1, z0, z1))
             if base_z_top > bb["zmin"] + 0.5:
@@ -793,6 +794,58 @@ def build_sheet_metal_enclosure(
                     "rects": rects,
                 }
             )
+
+    # Unify any profiled (stadium/trapezoid) and adjacent rectangular flange cutouts separated by < 1.65 mm
+    # into a single synchronized 3D + 2D stepped laser-cut polygon (guarantees SM-06 web >= 1.50 mm).
+    for side in ("east", "west", "south", "north"):
+        f_items = cov_flange_cutouts[side]
+        if len(f_items) < 2:
+            continue
+        f_items.sort(key=lambda d: float(d["s0"]))
+        merged_flange: list[dict[str, Any]] = []
+        idx_f = 0
+        while idx_f < len(f_items):
+            grp_f = [f_items[idx_f]]
+            while idx_f + 1 < len(f_items) and (float(f_items[idx_f + 1]["s0"]) - float(grp_f[-1]["s1"])) < 1.65:
+                idx_f += 1
+                grp_f.append(f_items[idx_f])
+            if len(grp_f) == 1:
+                merged_flange.append(grp_f[0])
+            else:
+                polys_sz: list[Polygon] = []
+                for k_g, fc_g in enumerate(grp_f):
+                    if fc_g.get("poly_sz"):
+                        p_g = Polygon(fc_g["poly_sz"]).buffer(0)
+                    else:
+                        r_list = fc_g.get("rects") or [(fc_g["s0"], fc_g["s1"], fc_g["z0"], fc_g["z1"])]
+                        p_g = unary_union([sbox(rs0, rz0, rs1, rz1) for rs0, rs1, rz0, rz1 in r_list]).buffer(0)
+                    polys_sz.append(p_g)
+                    if k_g > 0:
+                        prev_g = grp_f[k_g - 1]
+                        lap_p = min(1.8, 0.30 * (float(prev_g["s1"]) - float(prev_g["s0"])))
+                        lap_n = min(1.8, 0.30 * (float(fc_g["s1"]) - float(fc_g["s0"])))
+                        bs0 = float(prev_g["s1"]) - lap_p
+                        bs1 = float(fc_g["s0"]) + lap_n
+                        bz0 = min(float(prev_g["z0"]), float(fc_g["z0"]))
+                        bz1 = min(float(prev_g["z1"]), float(fc_g["z1"]))
+                        polys_sz.append(sbox(bs0, bz0, bs1, bz1))
+                u_poly = unary_union(polys_sz).buffer(0)
+                if u_poly.geom_type == "MultiPolygon":
+                    u_poly = max(u_poly.geoms, key=lambda g: g.area)
+                ext_coords = [(round(float(px), 4), round(float(pz), 4)) for px, pz in list(u_poly.exterior.coords)[:-1]]
+                merged_flange.append(
+                    {
+                        "id": "+".join(str(g["id"]) for g in grp_f),
+                        "s0": min(float(g["s0"]) for g in grp_f),
+                        "s1": max(float(g["s1"]) for g in grp_f),
+                        "z0": min(float(g["z0"]) for g in grp_f),
+                        "z1": max(float(g["z1"]) for g in grp_f),
+                        "poly_sz": ext_coords,
+                        "shape": "stepped_profile",
+                    }
+                )
+            idx_f += 1
+        cov_flange_cutouts[side] = merged_flange
 
     merged_top: list[tuple[list[str], float, float, float, float]] = []
     for pid, x0, x1, y0, y1 in cov_top_rects:
@@ -993,9 +1046,19 @@ def build_sheet_metal_enclosure(
         },
     }
 
-    # --- EXPORTS (3D Folded STEP + 1:1 Laser Flat DXF & SVG) ---
+    vol_base = solid_volume_mm3(base_solid)
+    vol_cover = solid_volume_mm3(cover_solid)
+    solids_dict: dict[str, cq.Shape] = {
+        "sheet_metal_base": base_solid,
+        "sheet_metal_cover": cover_solid,
+    }
+    if standoff_solids:
+        solids_dict["pem_standoffs"] = cq.Compound.makeCompound(standoff_solids)
+
+    # --- EXPORTS (3D Folded STEP + 1:1 Laser Flat DXF & SVG + 3-View Engineering Drawing) ---
     artifacts: dict[str, str] = {}
     flat_exports: dict[str, Any] = {}
+    eng_drawing_meta: dict[str, Any] = {}
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -1024,18 +1087,13 @@ def build_sheet_metal_enclosure(
         artifacts["cover_flat_dxf"] = flat_exports["cover"]["dxf_path"]
         artifacts["cover_flat_svg"] = flat_exports["cover"]["svg_path"]
 
+        eng_drawing_meta = export_engineering_drawing(solids_dict, contract, dfm_combined, "sheet_metal", out)
+        artifacts["engineering_drawing_svg"] = eng_drawing_meta["svg_path"]
+        artifacts["engineering_drawing_dxf"] = eng_drawing_meta["dxf_path"]
+
         dfm_file = out / "dfm_report.json"
         dfm_file.write_text(json.dumps(dfm_combined, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         artifacts["dfm_report"] = str(dfm_file)
-
-    vol_base = solid_volume_mm3(base_solid)
-    vol_cover = solid_volume_mm3(cover_solid)
-    solids_dict: dict[str, cq.Shape] = {
-        "sheet_metal_base": base_solid,
-        "sheet_metal_cover": cover_solid,
-    }
-    if standoff_solids:
-        solids_dict["pem_standoffs"] = cq.Compound.makeCompound(standoff_solids)
 
     return {
         "process": "sheet_metal",
@@ -1059,6 +1117,7 @@ def build_sheet_metal_enclosure(
             "vent_slots_count": vent_slots_built,
             "rf_windows": rf_records,
             "flush_bezel_tabs": bezel_records,
+            "engineering_drawing": eng_drawing_meta,
         },
         "ports": port_records,
         "dfm": dfm_combined,
