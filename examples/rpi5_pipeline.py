@@ -61,7 +61,9 @@ def run_rpi5_benchmark(
         ir = propose_enclosure_ir(contract, proc_key)
         save_ir(ir, out / "design_ir.json")
         res = builder(contract, ir, out)
-        ver = verify_assembly(contract, res["solids"], ir=ir, output_path=out / "assembly_verification.json")
+        ver = verify_assembly(
+            contract, res["solids"], ir=ir, output_path=out / "assembly_verification.json", require_hardware=True
+        )
 
         display_title = title
         if proc_key == "cnc_3axis" and len((ir.get("dfm_policy") or {}).get("machining_setups") or []) > 2:
@@ -89,20 +91,26 @@ def run_rpi5_benchmark(
             "rf_keepout_passed": ver["rf_keepout"]["passed"],
             "dfa_insertion": ver["dfa_insertion"],
             "cable_overmold_audit": ver["cable_overmold_audit"],
+            "hardware_parts_present": ver["hardware_parts_present"],
+            "hardware": res["metrics"].get("hardware", {}),
+            "mechanical_bom": res["metrics"].get("mechanical_bom", {}),
             "led_light_pipes": res["metrics"].get("led_light_pipes", []),
             "mass_g": res["metrics"]["total_mass_g"],
+            "total_assembly_mass_g": res["metrics"].get("total_assembly_mass_g", res["metrics"]["total_mass_g"]),
             "artifacts": res["artifacts"],
         }
         dfa_str = "PASS" if ver["dfa_insertion"]["passed"] else "FAIL"
+        hw_chk = ver["hardware_parts_present"]
+        hw_str = f"{'PASS' if hw_chk['passed'] else 'FAIL'}({hw_chk['total_hardware_solids']})"
         co_sum = ver["cable_overmold_audit"]
         print(
             f"[2/4] {proc_key:13s} | DFM={str(res['dfm']['passed']):5s} | ASM={str(ver['passed']):5s} | "
-            f"DFA={dfa_str} | Interf={ver['interference_volume_mm3']:.4f} mm3 | "
+            f"DFA={dfa_str} | HW={hw_str} | Interf={ver['interference_volume_mm3']:.4f} mm3 | "
             f"STEP={ver['companion_step_verification']['interference_volume_mm3'] if ver.get('companion_step_verification') else 'N/A'} mm3 | "
             f"Coax={ver['mounting_coaxiality']['max_eccentricity_mm']:.4f} mm | "
             f"Ports={ver['port_clearances']['passed']} | RF={ver['rf_keepout']['passed']} | "
             f"Overmold={co_sum['clear_count']}c/{co_sum['slim_boot_advisory_count']}s/{co_sum['blocked_count']}b | "
-            f"Mass={res['metrics']['total_mass_g']} g"
+            f"Mass={res['metrics'].get('total_assembly_mass_g', res['metrics']['total_mass_g'])} g"
         )
         if not res["dfm"]["passed"]:
             for pn, pr in res["dfm"]["parts"].items():
@@ -116,6 +124,8 @@ def run_rpi5_benchmark(
                 print(f"    SELF COLLISIONS: {ver['self_collisions']}")
             if not ver["dfa_insertion"]["passed"]:
                 print(f"    DFA FAIL: {ver['dfa_insertion']}")
+            if not ver["hardware_parts_present"]["passed"]:
+                print(f"    HW FAIL: {ver['hardware_parts_present']}")
             bad_ports = [p for p in ver["port_clearances"]["ports"] if not p["passed"]]
             if bad_ports:
                 print(f"    BAD PORTS: {bad_ports}")

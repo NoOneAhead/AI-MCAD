@@ -72,8 +72,61 @@ def _pcb_part_material(comp: dict[str, Any]) -> tuple[list[float], float, float,
 
 
 def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
-    """Return PBR material properties & explode vector for an enclosure part."""
+    """Return PBR material properties, hardware flag & layered explode vector for an assembly part."""
     name_l = part_name.lower()
+    if "fastener" in name_l or "screw" in name_l:
+        is_bot = "bottom" in name_l or "lower" in name_l
+        return {
+            "color": [0.796, 0.835, 0.882],  # Brushed SS304 stainless steel (#cbd5e1)
+            "emissive": [0.0, 0.0, 0.0],
+            "metalness": 0.92,
+            "roughness": 0.22,
+            "alpha": 1.0,
+            "is_optical": False,
+            "is_hardware": True,
+            "explode_z": -32.0 if is_bot else 40.0,
+            "is_shell": True,
+            "label": "SS304 Bottom Machine Screws" if is_bot else "SS304 Top Machine Screws",
+        }
+    if "insert" in name_l:
+        return {
+            "color": [0.831, 0.627, 0.090],  # Warm knurled brass (#d4a017)
+            "emissive": [0.0, 0.0, 0.0],
+            "metalness": 0.90,
+            "roughness": 0.26,
+            "alpha": 1.0,
+            "is_optical": False,
+            "is_hardware": True,
+            "explode_z": -10.0,
+            "is_shell": True,
+            "label": "Knurled Brass Heat-Set Inserts",
+        }
+    if "thermal_pad" in name_l:
+        return {
+            "color": [0.220, 0.741, 0.973],  # Translucent sky-blue thermal silicone (#38bdf8)
+            "emissive": [0.03, 0.08, 0.12],
+            "metalness": 0.02,
+            "roughness": 0.36,
+            "alpha": 0.72,
+            "is_optical": True,
+            "is_hardware": True,
+            "explode_z": 11.0,
+            "is_shell": True,
+            "label": "3.0 W/m·K Silicone Thermal Pads",
+        }
+    if "rubber_foot" in name_l or "rubber_feet" in name_l:
+        return {
+            "color": [0.118, 0.161, 0.231],  # Matte charcoal anti-slip silicone (#1e293b)
+            "emissive": [0.0, 0.0, 0.0],
+            "metalness": 0.04,
+            "roughness": 0.88,
+            "alpha": 1.0,
+            "is_optical": False,
+            "is_hardware": True,
+            "explode_z": -38.0,
+            "is_shell": True,
+            "label": "Anti-Slip Silicone Rubber Feet",
+        }
     if "light_pipe" in name_l:
         return {
             "color": [0.84, 0.95, 1.00],
@@ -82,21 +135,24 @@ def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
             "roughness": 0.08,
             "alpha": 0.48,
             "is_optical": True,
+            "is_hardware": True,
             "explode_z": 16.0,
             "is_shell": True,
             "label": "PC/PMMA Optical LED Light Pipes",
         }
     if "standoff" in name_l:
+        is_up = "upper" in name_l or "top" in name_l
         return {
-            "color": [0.82, 0.68, 0.30],
+            "color": [0.831, 0.627, 0.090],  # Warm brass / PEM standoff (#d4a017)
             "emissive": [0.0, 0.0, 0.0],
             "metalness": 0.90,
-            "roughness": 0.25,
+            "roughness": 0.24,
             "alpha": 1.0,
             "is_optical": False,
-            "explode_z": -10.0,
+            "is_hardware": True,
+            "explode_z": 14.0 if is_up else -10.0,
             "is_shell": True,
-            "label": "M2.5 PEM/Brass Standoffs",
+            "label": "Upper Brass/PEM Standoffs" if is_up else "Lower Brass/PEM Standoffs",
         }
     is_top = "top" in name_l or "cover" in name_l or "armor" in name_l
     if process.endswith("3d_print"):
@@ -107,6 +163,7 @@ def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
             "roughness": 0.58,
             "alpha": 1.0,
             "is_optical": False,
+            "is_hardware": False,
             "explode_z": 24.0 if is_top else -18.0,
             "is_shell": True,
             "label": "3D Print Top Shell (PETG-CF)" if is_top else "3D Print Bottom Shell (PETG-CF)",
@@ -119,6 +176,7 @@ def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
             "roughness": 0.26 if is_top else 0.22,
             "alpha": 1.0,
             "is_optical": False,
+            "is_hardware": False,
             "explode_z": 26.0 if is_top else -18.0,
             "is_shell": True,
             "label": "CNC 6061-T6 Thermal Armor (Top)" if is_top else "CNC 6061-T6 Baseplate (Bottom)",
@@ -131,6 +189,7 @@ def _enclosure_part_style(process: str, part_name: str) -> dict[str, Any]:
         "roughness": 0.30 if is_top else 0.24,
         "alpha": 1.0,
         "is_optical": False,
+        "is_hardware": False,
         "explode_z": 26.0 if is_top else -20.0,
         "is_shell": True,
         "label": "5052 Al Folded Top Cover (1.0 mm)" if is_top else "5052 Al Folded Base Tray (1.0 mm)",
@@ -663,6 +722,7 @@ def build_webgl_viewer(
                     "emissive": st.get("emissive", [0.0, 0.0, 0.0]),
                     "alpha": float(st.get("alpha", 1.0)),
                     "is_optical": bool(st.get("is_optical", False)),
+                    "is_hardware": bool(st.get("is_hardware", False)),
                     "explode_z": st["explode_z"],
                     "is_shell": st["is_shell"],
                     **enc,
@@ -1058,6 +1118,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <h3>透视与爆炸视图</h3>
       <div class="ctrl-row" style="flex-wrap:wrap;gap:6px 10px">
         <label><input type="checkbox" id="chkShowShell" checked /> 显示外壳</label>
+        <label><input type="checkbox" id="chkShowHardware" checked /> 显示紧固件与辅料</label>
         <label><input type="checkbox" id="chkShowPcb" checked /> <span id="lblShowPcb">显示 PCB</span></label>
         <label><input type="checkbox" id="chkShowLabels" checked /> Port Labels</label>
       </div>
@@ -1367,6 +1428,7 @@ function uploadMesh(item) {
     roughness: item.roughness,
     alpha: item.alpha !== undefined ? item.alpha : 1.0,
     isOptical: !!item.is_optical,
+    isHardware: !!item.is_hardware,
     explodeZ: item.explode_z || 0,
     isShell: !!item.is_shell,
     count: item.vertex_count,
@@ -1408,6 +1470,7 @@ for (const k of SCENE.process_order) {
 const state = {
   activeProc: SCENE.process_order[0],
   showShell: true,
+  showHardware: true,
   showPcb: true,
   showLabels: true,
   opacity: 1.0,
@@ -1655,9 +1718,15 @@ function updateInfoPanels() {
   const coax = v.mounting_coaxiality ? v.mounting_coaxiality.max_eccentricity_mm.toFixed(4) + " mm" : "N/A";
   const allOk = !!(v.passed && d.passed);
 
+  const massShow = m.total_assembly_mass_g ?? m.total_mass_g ?? "-";
+  const bomSum = m.mechanical_bom || {};
+  const bomBadge = bomSum.total_parts_count
+    ? ` · ${bomSum.total_parts_count} 件结构件 (含 ${bomSum.hardware_parts_count ?? 0} 紧固件/辅料)`
+    : "";
+
   document.getElementById("hudStatus").innerHTML = `
     <div style="font-weight:700;margin-bottom:4px">${p.title}</div>
-    <div style="color:#94a3b8;margin-bottom:5px">${p.material} · ${m.total_mass_g ?? "-"} g</div>
+    <div style="color:#94a3b8;margin-bottom:5px">${p.material} · ${massShow} g${bomBadge}</div>
     <div>状态: <span class="${allOk ? "badge-pass" : "badge-fail"}">${allOk ? "PASS · 零干涉 · 真DFM通过" : "CHECK REQUIRED"}</span></div>
     <div style="font-family:monospace;margin-top:3px;color:#cbd5e1">B-Rep 干涉: ${iv} mm³</div>
   `;
@@ -1699,6 +1768,25 @@ function updateInfoPanels() {
   if (Array.isArray(m.led_light_pipes) && m.led_light_pipes.length) {
     rows.push(["LED 透明导光柱", `<span class="badge-pass">${m.led_light_pipes.length}× PC/PMMA 零干涉</span>`]);
   }
+  if (v.hardware_parts_present && v.hardware_parts_present.applicable) {
+    const hw = v.hardware_parts_present;
+    const hc = hw.counts || {};
+    const partsTxt = [];
+    if (hc.fasteners_total) partsTxt.push(`${hc.fasteners_total}×螺丝`);
+    if (hc.heat_set_inserts) partsTxt.push(`${hc.heat_set_inserts}×铜螺母`);
+    if (hc.pem_standoffs) partsTxt.push(`${hc.pem_standoffs}×PEM柱`);
+    if (hc.thermal_pads) partsTxt.push(`${hc.thermal_pads}×导热垫`);
+    if (hc.rubber_feet) partsTxt.push(`${hc.rubber_feet}×脚垫`);
+    if (hc.led_light_pipes) partsTxt.push(`${hc.led_light_pipes}×导光柱`);
+    rows.push([
+      "机械紧固件与辅料",
+      `<span class="${hw.passed ? "badge-pass" : "badge-fail"}">${hw.passed ? "PASS" : "MISSING"} (${partsTxt.join(" · ") || hw.total_hardware_solids + " 件"})</span>`,
+    ]);
+  }
+  if (m.mechanical_bom && m.mechanical_bom.total_parts_count) {
+    const bs = m.mechanical_bom;
+    rows.push(["整机结构 BOM", `${bs.total_parts_count} 件 (${bs.line_items} 类 · ${bs.total_mass_g} g)`]);
+  }
   if (m.k_factor !== undefined) {
     rows.push(["K-Factor / BA(90°)", `${m.k_factor} / ${m.bend_allowance_90_mm} mm`]);
   }
@@ -1725,6 +1813,12 @@ function updateInfoPanels() {
 // --- Bind Controls ---
 const $ = id => document.getElementById(id);
 $("chkShowShell").onchange = e => { state.showShell = e.target.checked; requestDraw(); };
+function setShowHardware(flag) {
+  state.showHardware = !!flag;
+  $("chkShowHardware").checked = state.showHardware;
+  requestDraw();
+}
+$("chkShowHardware").onchange = e => setShowHardware(e.target.checked);
 $("chkShowPcb").onchange = e => { state.showPcb = e.target.checked; requestDraw(); };
 function setShowLabels(flag) {
   state.showLabels = !!flag;
@@ -1853,6 +1947,7 @@ window.__AI_MCAD_VIEWER__ = {
   selectProcess,
   setOpacityPct,
   setExplodePct,
+  setShowHardware,
   setShowLabels,
   getPortLabels: () => PORT_LABELS.map(p => ({ ...p })),
   setClip(xOn, xVal, yOn, yVal, zOn, zVal) {
@@ -1938,28 +2033,41 @@ function render() {
     gl.drawArrays(gl.LINES, 0, gridGeo.count);
     gl.uniform1f(loc.uIsGrid, 0.0);
 
-    // 2. Opaque pass: PCB components (+ opaque structural shells when opacity >= 0.99)
+    // 2. Opaque pass: PCB components, opaque hardware (fasteners/inserts/standoffs/feet), and solid shells
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     if (state.showPcb) {
       for (const m of pcbGpuMeshes) drawMesh(m, 1.0, state.explode);
     }
-    const activeShells = procGpuMeshes[state.activeProc] || [];
-    const opticalShells = activeShells.filter(m => m.isOptical);
-    const opaqueShells = activeShells.filter(m => !m.isOptical);
+    const activeParts = procGpuMeshes[state.activeProc] || [];
+    const shellOpaque = activeParts.filter(m => !m.isHardware && !m.isOptical);
+    const shellOptical = activeParts.filter(m => !m.isHardware && m.isOptical);
+    const hwOpaque = activeParts.filter(m => m.isHardware && !m.isOptical);
+    const hwOptical = activeParts.filter(m => m.isHardware && m.isOptical);
+
+    if (state.showHardware) {
+      for (const m of hwOpaque) drawMesh(m, 1.0, state.explode);
+    }
     if (state.showShell && state.opacity >= 0.99) {
-      for (const m of opaqueShells) drawMesh(m, 1.0, state.explode);
+      for (const m of shellOpaque) drawMesh(m, 1.0, state.explode);
     }
 
-    // 3. Transparent pass: X-ray translucent structural shells + crystal-clear optical LED light pipes
-    if (state.showShell && (state.opacity < 0.99 || opticalShells.length > 0)) {
+    // 3. Transparent pass: X-ray translucent shells + translucent optical light pipes & silicone thermal pads
+    const hasShellTrans = state.showShell && (state.opacity < 0.99 || shellOptical.length > 0);
+    const hasHwTrans = state.showHardware && hwOptical.length > 0;
+    if (hasShellTrans || hasHwTrans) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      if (state.opacity < 0.99) {
-        for (const m of opaqueShells) drawMesh(m, state.opacity, state.explode);
+      if (state.showShell && state.opacity < 0.99) {
+        for (const m of shellOpaque) drawMesh(m, state.opacity, state.explode);
       }
-      for (const m of opticalShells) drawMesh(m, Math.min(m.alpha, Math.max(0.28, state.opacity)), state.explode);
+      if (state.showShell) {
+        for (const m of shellOptical) drawMesh(m, Math.min(m.alpha, Math.max(0.28, state.opacity)), state.explode);
+      }
+      if (state.showHardware) {
+        for (const m of hwOptical) drawMesh(m, m.alpha, state.explode);
+      }
       gl.depthMask(true);
       gl.disable(gl.BLEND);
     }

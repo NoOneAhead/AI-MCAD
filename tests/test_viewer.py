@@ -190,6 +190,30 @@ def test_viewer_embeds_native_aieda_glb_with_pbr_materials(rpi5_contract, tmp_pa
         cz = 0.5 * (bb["zmin"] + bb["zmax"])
         assert abs(label_map[sid]["label_anchor_mm"][2] - cz) >= 4.0
 
+    # Verify hardware PBR toggle, distinct PBR materials, and layered explode Z ordering
+    assert 'id="chkShowHardware" checked' in html
+    assert "显示紧固件与辅料" in html
+    assert "setShowHardware" in html
+    cnc_meshes = {m["id"]: m for m in scene["processes"]["cnc_3axis"]["meshes"]}
+    assert {"cnc_top_armor", "cnc_bottom_base", "fasteners_top", "thermal_pads", "rubber_feet", "led_light_pipes"}.issubset(
+        cnc_meshes.keys()
+    )
+    assert cnc_meshes["fasteners_top"]["is_hardware"] is True
+    assert cnc_meshes["thermal_pads"]["is_hardware"] is True
+    assert cnc_meshes["thermal_pads"]["is_optical"] is True
+    assert cnc_meshes["rubber_feet"]["is_hardware"] is True
+    assert cnc_meshes["cnc_top_armor"]["is_hardware"] is False
+    # Layered exploded animation: top screws > top armor > light pipes > thermal pads > 0 > bottom base > rubber feet
+    assert (
+        cnc_meshes["fasteners_top"]["explode_z"]
+        > cnc_meshes["cnc_top_armor"]["explode_z"]
+        > cnc_meshes["led_light_pipes"]["explode_z"]
+        > cnc_meshes["thermal_pads"]["explode_z"]
+        > 0.0
+        > cnc_meshes["cnc_bottom_base"]["explode_z"]
+        > cnc_meshes["rubber_feet"]["explode_z"]
+    )
+
     # Zero external CDN or remote asset fetches (SVG XML namespace URI is a local DOM identifier, not a fetch)
     assert not re.search(r'(?:src|href)\s*=\s*["\']https?://', html, flags=re.IGNORECASE)
     assert not re.search(r'url\(\s*["\']?https?://', html, flags=re.IGNORECASE)

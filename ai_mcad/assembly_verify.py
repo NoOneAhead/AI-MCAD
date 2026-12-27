@@ -31,7 +31,7 @@ from OCP.GeomAbs import GeomAbs_Cylinder
 from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
-from OCP.TopAbs import TopAbs_FACE, TopAbs_IN
+from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
@@ -44,6 +44,7 @@ from .geometry import (
     make_port_profile_solid,
     solid_bbox_mm,
 )
+from .hardware import is_hardware_part_name
 
 RECESS_MIN_MM = -1.5
 RECESS_MAX_MM = 1.2
@@ -567,10 +568,12 @@ def verify_dfa_insertion(
             continue
 
         name_l = enc_name.lower()
-        if any(k in name_l for k in ("bottom", "base", "tray", "standoff")):
+        if any(k in name_l for k in ("bottom", "base", "tray", "lower", "insert", "rubber_foot", "rubber_feet")):
             z_candidates = (1.0,)
-        elif any(k in name_l for k in ("top", "cover", "armor", "lid", "light_pipe")):
+        elif any(k in name_l for k in ("top", "cover", "armor", "lid", "light_pipe", "thermal_pad", "upper")):
             z_candidates = (-1.0,)
+        elif "standoff" in name_l:
+            z_candidates = (1.0,)
         else:
             z_candidates = (1.0, -1.0)
 
@@ -885,7 +888,9 @@ def audit_cable_overmold(
       with the commercial overmold boot.
     """
     row_by_id = {r["port_id"]: r for r in port_rows}
-    structural_solids = [v for k, v in enclosure_solids.items() if "light_pipe" not in k.lower()]
+    structural_solids = [v for k, v in enclosure_solids.items() if not is_hardware_part_name(k)]
+    if not structural_solids:
+        structural_solids = list(enclosure_solids.values())
     rows: list[dict[str, Any]] = []
 
     for p in contract.get("ports", []):
@@ -987,12 +992,122 @@ def audit_cable_overmold(
     }
 
 
+def _count_solids(shape: cq.Shape | None) -> int:
+    """Count individual B-Rep Solid entities inside a shape or compound."""
+    if shape is None:
+        return 0
+    cnt = 0
+    exp = TopExp_Explorer(shape.wrapped, TopAbs_SOLID)
+    while exp.More():
+        cnt += 1
+        exp.Next()
+    return cnt
+
+
+def _verify_hardware_parts_present(
+    contract: dict[str, Any],
+    enclosure_solids: dict[str, cq.Shape],
+    ir: dict[str, Any] | None,
+    require_hardware: bool | None = None,
+) -> dict[str, Any]:
+    """Verify required standard mechanical hardware solids are physically present in the assembly."""
+    proc = str((ir.get("process") if ir else "") or "")
+    known_proc = proc in ("fdm_3d_print", "sla_3d_print", "sls_3d_print", "cnc_3axis", "sheet_metal")
+    has_any_hw = any(is_hardware_part_name(k) for k in enclosure_solids)
+    applicable = bool(require_hardware) if require_hardware is not None else (known_proc and has_any_hw)
+
+    fasteners_top = _count_solids(enclosure_solids.get("fasteners_top"))
+    fasteners_bottom = _count_solids(enclosure_solids.get("fasteners_bottom"))
+    extra_fasteners = sum(
+        _count_solids(v)
+        for k, v in enclosure_solids.items()
+        if k not in ("fasteners_top", "fasteners_bottom")
+        and any(tok in k.lower() for tok in ("fastener", "screw"))
+    )
+    fasteners_total = fasteners_top + fasteners_bottom + extra_fasteners
+    heat_set_inserts = _count_solids(enclosure_solids.get("heat_set_inserts"))
+    pem_standoffs = sum(
+        _count_solids(v) for k, v in enclosure_solids.items() if "standoff" in k.lower()
+    )
+    thermal_pads = _count_solids(enclosure_solids.get("thermal_pads"))
+    rubber_feet = _count_solids(enclosure_solids.get("rubber_feet"))
+    led_light_pipes = _count_solids(enclosure_solids.get("led_light_pipes"))
+
+    n_mh = len(contract.get("mounting_holes", []))
+    n_thermal = len((ir.get("thermal_interfaces") or []) if ir else [])
+    has_top_leds = any(
+        p.get("category") == "led" and p.get("direction") == "top"
+        for p in contract.get("ports", [])
+    )
+
+    expected: dict[str, int] = {}
+    missing: list[str] = []
+
+    if applicable:
+        exp_fasteners = (2 * n_mh) if proc == "sheet_metal" else n_mh
+        expected["fasteners"] = exp_fasteners
+        if fasteners_total < exp_fasteners:
+            missing.append(f"fasteners: got {fasteners_total}, expected {exp_fasteners}")
+
+        if "3d_print" in proc:
+            expected["heat_set_inserts"] = n_mh
+            if heat_set_inserts < n_mh:
+                missing.append(f"heat_set_inserts: got {heat_set_inserts}, expected {n_mh}")
+
+        if proc == "sheet_metal":
+            exp_so = 2 * n_mh
+            expected["pem_standoffs"] = exp_so
+            if pem_standoffs < exp_so:
+                missing.append(f"pem_standoffs: got {pem_standoffs}, expected {exp_so}")
+
+        if proc == "cnc_3axis":
+            expected["thermal_pads"] = n_thermal
+            if thermal_pads < n_thermal:
+                missing.append(f"thermal_pads: got {thermal_pads}, expected {n_thermal}")
+
+        expected["rubber_feet"] = 4
+        if rubber_feet < 4:
+            missing.append(f"rubber_feet: got {rubber_feet}, expected 4")
+
+        if has_top_leds and ("3d_print" in proc or proc == "cnc_3axis"):
+            expected["led_light_pipes_min"] = 1
+            if led_light_pipes < 1:
+                missing.append(f"led_light_pipes: got {led_light_pipes}, expected >= 1")
+
+    counts = {
+        "fasteners_top": fasteners_top,
+        "fasteners_bottom": fasteners_bottom,
+        "fasteners_total": fasteners_total,
+        "heat_set_inserts": heat_set_inserts,
+        "pem_standoffs": pem_standoffs,
+        "thermal_pads": thermal_pads,
+        "rubber_feet": rubber_feet,
+        "led_light_pipes": led_light_pipes,
+    }
+    return {
+        "applicable": applicable,
+        "passed": (len(missing) == 0) if applicable else True,
+        "counts": counts,
+        "expected": expected,
+        "missing": missing,
+        "total_hardware_solids": (
+            fasteners_total
+            + heat_set_inserts
+            + pem_standoffs
+            + thermal_pads
+            + rubber_feet
+            + led_light_pipes
+        ),
+    }
+
+
 def verify_assembly(
     contract: dict[str, Any],
     enclosure_solids: dict[str, cq.Shape],
     ir: dict[str, Any] | None = None,
     companion_step_path: str | Path | None = None,
     output_path: str | Path | None = None,
+    require_hardware: bool | None = None,
 ) -> dict[str, Any]:
     """Run full electromechanical B-Rep verification of enclosure solids against PCB contract."""
     pcb = build_pcb_brep(contract)
@@ -1056,9 +1171,19 @@ def verify_assembly(
             "passed": step_interference == 0.0,
         }
 
+    # Separate structural enclosure shells from purchased mechanical hardware / optical accessories.
+    # Every hardware part has ALREADY been verified in Steps 1, 1b, 1c (exact 0.0 mm³ interference
+    # vs PCB, shells, sibling hardware, and companion vendor STEP) and will be verified in Step 6 (DFA)
+    # and Step 8 (hardware_parts_present); structural_solids isolates shell bores, aluminum thermal
+    # bosses, outer panel surfaces, and RF openings without masking by silicone pads/feet/light pipes.
+    structural_solids: dict[str, cq.Shape] = {
+        k: v for k, v in enclosure_solids.items() if not is_hardware_part_name(k)
+    } or dict(enclosure_solids)
+    light_pipe_shape: cq.Shape | None = enclosure_solids.get("led_light_pipes")
+
     # 2. Mounting Hole Coaxiality Verification
     enc_cylinders: dict[str, list[dict[str, float]]] = {
-        name: _extract_vertical_cylinders(shp) for name, shp in enclosure_solids.items()
+        name: _extract_vertical_cylinders(shp) for name, shp in structural_solids.items()
     }
     coaxiality_rows: list[dict[str, Any]] = []
     max_eccentricity = 0.0
@@ -1108,7 +1233,7 @@ def verify_assembly(
     # 3. Thermal Pad Gap Verification (for IRs declaring thermal_interfaces, e.g. CNC aluminum armor)
     thermal_rows: list[dict[str, Any]] = []
     if ir and ir.get("thermal_interfaces"):
-        enc_union = list(enclosure_solids.values())
+        enc_union = list(structural_solids.values())
         for ti in ir["thermal_interfaces"]:
             tid = ti["target_id"]
             expected_gap = float(ti.get("thermal_pad_gap_mm", 0.5))
@@ -1152,8 +1277,8 @@ def verify_assembly(
     thermal_passed = all(r["passed"] for r in thermal_rows) if thermal_rows else True
 
     # 4. Port Mating Corridor & Opening Clearance Verification
-    # Compute global outer bounding box of the enclosure assembly
-    all_bbs = [solid_bbox_mm(s) for s in enclosure_solids.values()]
+    # Compute global outer bounding box of the structural enclosure shells
+    all_bbs = [solid_bbox_mm(s) for s in structural_solids.values()]
     enc_xmin = min(b["xmin"] for b in all_bbs)
     enc_xmax = max(b["xmax"] for b in all_bbs)
     enc_ymin = min(b["ymin"] for b in all_bbs)
@@ -1168,13 +1293,6 @@ def verify_assembly(
         "zmin": enc_zmin,
         "zmax": enc_zmax,
     }
-
-    # Separate opaque structural shells from transparent optical light pipes for port corridor & raycasts
-    # (light pipes are STILL fully checked for 0.0 mm³ interference vs PCB, shells, STEP, and DFA!).
-    structural_solids: dict[str, cq.Shape] = {
-        k: v for k, v in enclosure_solids.items() if "light_pipe" not in k.lower()
-    } or dict(enclosure_solids)
-    light_pipe_shape: cq.Shape | None = enclosure_solids.get("led_light_pipes")
 
     # Build reusable OCCT B-Rep ray-face intersectors for exact local panel recess measurements
     enc_intersectors: list[IntCurvesFace_ShapeIntersector] = []
@@ -1274,7 +1392,7 @@ def verify_assembly(
             min_d = min(brep_min_distance_mm(sw_solid, eshp) for eshp in enclosure_solids.values())
             axis_ok = bool(actuation_axis_matched) if is_button else (direction in _SIDE_DIRECTIONS)
             plunger_gap = (
-                _measure_button_plunger_face_gap_mm(enclosure_solids, actuation_direction or direction, bb)
+                _measure_button_plunger_face_gap_mm(structural_solids, actuation_direction or direction, bb)
                 if (actuation_direction or direction) in _SIDE_DIRECTIONS
                 else None
             )
@@ -1504,7 +1622,7 @@ def verify_assembly(
                 float(tool_bb["zmax"]) + 0.05,
                 max(float(tool_bb["zmax"]), enc_zmax) + 10.0,
             )
-            tool_blocked = sum(brep_intersection_volume_mm3(tool_corridor, eshp) for eshp in structural_solids.values())
+            tool_blocked = sum(brep_intersection_volume_mm3(tool_corridor, eshp) for eshp in enclosure_solids.values())
             tool_ok = tool_blocked == 0.0
             row["tool_access_direction"] = tool_dir
             row["tool_access_corridor_blocked_mm3"] = round(tool_blocked, 5)
@@ -1544,6 +1662,10 @@ def verify_assembly(
 
     # 5. RF Keepout Verification (metallic enclosures: CNC aluminum / Sheet metal)
     is_metallic = (ir is not None and ir.get("process") in ("cnc_3axis", "sheet_metal"))
+    non_metallic_tokens = ("light_pipe", "thermal_pad", "rubber_foot", "rubber_feet")
+    metallic_solids = {
+        k: v for k, v in enclosure_solids.items() if not any(t in k.lower() for t in non_metallic_tokens)
+    }
     rf_rows: list[dict[str, Any]] = []
     if is_metallic:
         for rf in contract.get("rf_keepouts", []):
@@ -1556,7 +1678,7 @@ def verify_assembly(
                 bb["zmax"] + 0.5,
                 enc_zmax + 5.0,
             )
-            obs_vol = sum(brep_intersection_volume_mm3(rf_col, eshp) for eshp in structural_solids.values())
+            obs_vol = sum(brep_intersection_volume_mm3(rf_col, eshp) for eshp in metallic_solids.values())
             rf_rows.append(
                 {
                     "target_id": rf["id"],
@@ -1572,6 +1694,11 @@ def verify_assembly(
     # 7. Commercial Cable Overmold Audit (honest telemetry & procurement advisory)
     cable_overmold_audit = audit_cable_overmold(contract, enclosure_solids, port_rows)
 
+    # 8. Mechanical Hardware & Fasteners Completeness Gate
+    hardware_parts_present = _verify_hardware_parts_present(
+        contract, enclosure_solids, ir, require_hardware=require_hardware
+    )
+
     overall_passed = bool(
         total_interference == 0.0
         and total_self_interference == 0.0
@@ -1581,6 +1708,7 @@ def verify_assembly(
         and ports_passed
         and rf_passed
         and dfa_insertion["passed"]
+        and hardware_parts_present["passed"]
     )
 
     report = {
@@ -1619,6 +1747,7 @@ def verify_assembly(
         },
         "dfa_insertion": dfa_insertion,
         "cable_overmold_audit": cable_overmold_audit,
+        "hardware_parts_present": hardware_parts_present,
     }
 
     if output_path is not None:

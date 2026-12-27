@@ -165,6 +165,7 @@ def build_enclosure(
                 ir=ir,
                 companion_step_path=step_override,
                 output_path=Path(output_dir) / "assembly_verification.json",
+                require_hardware=True,
             )
     except ToolError:
         raise

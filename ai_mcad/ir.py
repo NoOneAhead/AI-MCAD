@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .contract import canonical_json_bytes, verify_contract_sha256
+from .hardware import select_fastener_spec
 
 IR_SCHEMA = "ai-mcad/design/1.0"
 VALID_PROCESSES = ("fdm_3d_print", "sla_3d_print", "sls_3d_print", "cnc_3axis", "sheet_metal")
@@ -135,6 +136,7 @@ def propose_enclosure_ir(
 
     primary_thermals = [t for t in contract.get("thermal_sources", []) if t.get("priority") == "primary"]
     rf_zones = contract.get("rf_keepouts", [])
+    fspec = select_fastener_spec(contract.get("mounting_holes") or [])
 
     if process.endswith("3d_print"):
         sub = process.split("_")[0].upper()
@@ -171,13 +173,13 @@ def propose_enclosure_ir(
             },
             "mounting": {
                 "bind": "all_contract_mounting_holes",
-                "fastener": "M2.5",
-                "bottom_boss_od_mm": 6.4,
-                "heat_set_insert_bore_mm": 3.5,
-                "heat_set_insert_depth_mm": 4.2,
-                "top_boss_od_mm": 5.8,
-                "screw_clearance_bore_mm": 2.8,
-                "countersink_diameter_mm": 5.0,
+                "fastener": fspec["nominal"],
+                "bottom_boss_od_mm": fspec["bottom_boss_od_mm"],
+                "heat_set_insert_bore_mm": fspec["insert_bore_mm"],
+                "heat_set_insert_depth_mm": fspec["insert_depth_mm"],
+                "top_boss_od_mm": fspec["top_boss_od_mm"],
+                "screw_clearance_bore_mm": fspec["clearance_bore_mm"],
+                "countersink_diameter_mm": fspec["countersink_diameter_mm"],
                 "pcb_seat_gap_mm": 0.05,
             },
             "ports": _default_ports_ir(contract, process),
@@ -258,11 +260,11 @@ def propose_enclosure_ir(
             },
             "mounting": {
                 "bind": "all_contract_mounting_holes",
-                "fastener": "M2.5",
-                "bottom_boss_od_mm": 5.6,
-                "bottom_thread_pilot_mm": 2.1,
-                "top_boss_od_mm": 5.4,
-                "screw_clearance_bore_mm": 2.8,
+                "fastener": fspec["nominal"],
+                "bottom_boss_od_mm": fspec["cnc_bottom_boss_od_mm"],
+                "bottom_thread_pilot_mm": fspec["pilot_bore_mm"],
+                "top_boss_od_mm": fspec["cnc_top_boss_od_mm"],
+                "screw_clearance_bore_mm": fspec["clearance_bore_mm"],
                 "pcb_seat_gap_mm": 0.05,
             },
             "thermal_interfaces": [
@@ -341,9 +343,9 @@ def propose_enclosure_ir(
             },
             "mounting": {
                 "bind": "all_contract_mounting_holes",
-                "fastener": "M2.5_PEM_STANDOFF",
-                "standoff_od_mm": 5.6,
-                "base_hole_diameter_mm": 2.8,
+                "fastener": f"{fspec['nominal']}_PEM_STANDOFF",
+                "standoff_od_mm": fspec["standoff_od_mm"],
+                "base_hole_diameter_mm": fspec["clearance_bore_mm"],
                 "pcb_seat_gap_mm": 0.05,
             },
             "rf_windows": [

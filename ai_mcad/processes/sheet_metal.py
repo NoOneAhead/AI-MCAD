@@ -33,6 +33,18 @@ from ..geometry import (
     solid_bbox_mm,
     solid_volume_mm3,
 )
+from ..hardware import (
+    DENSITY_BRASS_G_CM3,
+    DENSITY_RUBBER_FOOT_G_CM3,
+    DENSITY_SS304_G_CM3,
+    build_rubber_feet,
+    compute_shape_mass_g,
+    export_named_assembly_step,
+    make_pem_standoff,
+    make_socket_button_screw,
+    select_fastener_spec,
+    write_mechanical_bom,
+)
 from ..ir import validate_ir
 
 
@@ -153,112 +165,106 @@ def _build_four_flange_tray(
                     "is_tab": False,
                 }
             )
-        elif sints and not stabs:
-            # Open-end L-bay flange interrupt (e.g. dual-axis screw terminal top screwdriver access):
-            # omits the bent flange across [gap_s0, gap_s1] and laser-notches the web cleanly inward.
-            cur = span_lo
-            main_idx = 0
-            for intr in sints:
-                g0 = max(span_lo, float(intr["gap_s0"]))
-                g1 = min(span_hi, float(intr["gap_s1"]))
-                if g0 - cur >= 5.0:
-                    segs.append(
-                        {
-                            "id": f"BEND_{side.upper()}_{main_idx}",
-                            "axis": axis,
-                            "sign": sign,
-                            "out_coord": main_out,
-                            "tangent_coord": main_t,
-                            "s0": cur,
-                            "s1": g0,
-                            "is_tab": False,
-                        }
-                    )
-                    main_idx += 1
-                ns0 = max(g0, float(intr["notch_s0"]))
-                ns1 = min(g1, float(intr["notch_s1"]))
-                in_coord = float(intr["notch_in_coord"])
-                if side == "west" and in_coord > main_t:
-                    web_notches_2d.append(sbox(main_t - 0.1, ns0, in_coord, ns1))
-                    web_notches_3d.append((main_t - 0.5, in_coord, ns0, ns1))
-                elif side == "east" and in_coord < main_t:
-                    web_notches_2d.append(sbox(in_coord, ns0, main_t + 0.1, ns1))
-                    web_notches_3d.append((in_coord, main_t + 0.5, ns0, ns1))
-                elif side == "south" and in_coord > main_t:
-                    web_notches_2d.append(sbox(ns0, main_t - 0.1, ns1, in_coord))
-                    web_notches_3d.append((ns0, ns1, main_t - 0.5, in_coord))
-                elif side == "north" and in_coord < main_t:
-                    web_notches_2d.append(sbox(ns0, in_coord, ns1, main_t + 0.1))
-                    web_notches_3d.append((ns0, ns1, in_coord, main_t + 0.5))
-                cur = g1
-            if span_hi - cur >= 5.0:
-                segs.append(
-                    {
-                        "id": f"BEND_{side.upper()}_{main_idx}",
-                        "axis": axis,
-                        "sign": sign,
-                        "out_coord": main_out,
-                        "tangent_coord": main_t,
-                        "s0": cur,
-                        "s1": span_hi,
-                        "is_tab": False,
-                    }
-                )
         else:
+            # Unified sorted event stream supporting inset bezel tabs AND open-end L-bay flange interrupts
+            # simultaneously on the same wall (e.g. inset USB-C bezel + L-bay screw terminal on one edge).
+            events: list[tuple[float, str, dict[str, Any]]] = []
+            for tb in stabs:
+                events.append((max(span_lo, float(tb["s0"])), "tab", tb))
+            for intr in sints:
+                events.append((max(span_lo, float(intr["gap_s0"])), "interrupt", intr))
+            events.sort(key=lambda e: e[0])
+
             cur = span_lo
             main_idx = 0
-            for tidx, tb in enumerate(stabs):
-                t_s0 = max(span_lo, float(tb["s0"]))
-                t_s1 = min(span_hi, float(tb["s1"]))
-                t_out = float(tb["out_coord"])
-                t_tan = t_out - sign * ossb
-                left_end = t_s0 - tab_gap
-                if left_end - cur >= 5.0:
+            tab_idx = 0
+            for _ev_s, ev_kind, ev in events:
+                if ev_kind == "interrupt":
+                    g0 = max(span_lo, float(ev["gap_s0"]))
+                    g1 = min(span_hi, float(ev["gap_s1"]))
+                    if g0 - cur >= 5.0:
+                        segs.append(
+                            {
+                                "id": f"BEND_{side.upper()}_{main_idx}",
+                                "axis": axis,
+                                "sign": sign,
+                                "out_coord": main_out,
+                                "tangent_coord": main_t,
+                                "s0": cur,
+                                "s1": g0,
+                                "is_tab": False,
+                            }
+                        )
+                        main_idx += 1
+                    ns0 = max(g0, float(ev["notch_s0"]))
+                    ns1 = min(g1, float(ev["notch_s1"]))
+                    in_coord = float(ev["notch_in_coord"])
+                    if side == "west" and in_coord > main_t:
+                        web_notches_2d.append(sbox(main_t - 0.1, ns0, in_coord, ns1))
+                        web_notches_3d.append((main_t - 0.5, in_coord, ns0, ns1))
+                    elif side == "east" and in_coord < main_t:
+                        web_notches_2d.append(sbox(in_coord, ns0, main_t + 0.1, ns1))
+                        web_notches_3d.append((in_coord, main_t + 0.5, ns0, ns1))
+                    elif side == "south" and in_coord > main_t:
+                        web_notches_2d.append(sbox(ns0, main_t - 0.1, ns1, in_coord))
+                        web_notches_3d.append((ns0, ns1, main_t - 0.5, in_coord))
+                    elif side == "north" and in_coord < main_t:
+                        web_notches_2d.append(sbox(ns0, in_coord, ns1, main_t + 0.1))
+                        web_notches_3d.append((ns0, ns1, in_coord, main_t + 0.5))
+                    cur = max(cur, g1)
+                else:
+                    t_s0 = max(span_lo, float(ev["s0"]))
+                    t_s1 = min(span_hi, float(ev["s1"]))
+                    t_out = float(ev["out_coord"])
+                    t_tan = t_out - sign * ossb
+                    left_end = t_s0 - tab_gap
+                    if left_end - cur >= 5.0:
+                        segs.append(
+                            {
+                                "id": f"BEND_{side.upper()}_{main_idx}",
+                                "axis": axis,
+                                "sign": sign,
+                                "out_coord": main_out,
+                                "tangent_coord": main_t,
+                                "s0": cur,
+                                "s1": left_end,
+                                "is_tab": False,
+                            }
+                        )
+                        main_idx += 1
                     segs.append(
                         {
-                            "id": f"BEND_{side.upper()}_{main_idx}",
+                            "id": f"BEND_{side.upper()}_TAB_{tab_idx}",
                             "axis": axis,
                             "sign": sign,
-                            "out_coord": main_out,
-                            "tangent_coord": main_t,
-                            "s0": cur,
-                            "s1": left_end,
-                            "is_tab": False,
+                            "out_coord": t_out,
+                            "tangent_coord": t_tan,
+                            "s0": t_s0,
+                            "s1": t_s1,
+                            "is_tab": True,
                         }
                     )
-                    main_idx += 1
-                segs.append(
-                    {
-                        "id": f"BEND_{side.upper()}_TAB_{tidx}",
-                        "axis": axis,
-                        "sign": sign,
-                        "out_coord": t_out,
-                        "tangent_coord": t_tan,
-                        "s0": t_s0,
-                        "s1": t_s1,
-                        "is_tab": True,
-                    }
-                )
-                # Carve laser relief notch back from main tangent to inset tab tangent
-                n_s0 = max(ty0 if axis == "Y" else tx0, t_s0 - tab_gap)
-                n_s1 = min(ty1 if axis == "Y" else tx1, t_s1 + tab_gap)
-                if side == "west":
-                    xlo_n, xhi_n = main_t - 0.1, t_tan
-                    web_notches_2d.append(sbox(xlo_n, n_s0, xhi_n, n_s1))
-                    web_notches_3d.append((xlo_n, xhi_n, n_s0, n_s1))
-                elif side == "east":
-                    xlo_n, xhi_n = t_tan, main_t + 0.1
-                    web_notches_2d.append(sbox(xlo_n, n_s0, xhi_n, n_s1))
-                    web_notches_3d.append((xlo_n, xhi_n, n_s0, n_s1))
-                elif side == "south":
-                    ylo_n, yhi_n = main_t - 0.1, t_tan
-                    web_notches_2d.append(sbox(n_s0, ylo_n, n_s1, yhi_n))
-                    web_notches_3d.append((n_s0, n_s1, ylo_n, yhi_n))
-                else:
-                    ylo_n, yhi_n = t_tan, main_t + 0.1
-                    web_notches_2d.append(sbox(n_s0, ylo_n, n_s1, yhi_n))
-                    web_notches_3d.append((n_s0, n_s1, ylo_n, yhi_n))
-                cur = t_s1 + tab_gap
+                    tab_idx += 1
+                    # Carve laser relief notch back from main tangent to inset tab tangent
+                    n_s0 = max(ty0 if axis == "Y" else tx0, t_s0 - tab_gap)
+                    n_s1 = min(ty1 if axis == "Y" else tx1, t_s1 + tab_gap)
+                    if side == "west":
+                        xlo_n, xhi_n = main_t - 0.1, t_tan
+                        web_notches_2d.append(sbox(xlo_n, n_s0, xhi_n, n_s1))
+                        web_notches_3d.append((xlo_n, xhi_n, n_s0, n_s1))
+                    elif side == "east":
+                        xlo_n, xhi_n = t_tan, main_t + 0.1
+                        web_notches_2d.append(sbox(xlo_n, n_s0, xhi_n, n_s1))
+                        web_notches_3d.append((xlo_n, xhi_n, n_s0, n_s1))
+                    elif side == "south":
+                        ylo_n, yhi_n = main_t - 0.1, t_tan
+                        web_notches_2d.append(sbox(n_s0, ylo_n, n_s1, yhi_n))
+                        web_notches_3d.append((n_s0, n_s1, ylo_n, yhi_n))
+                    else:
+                        ylo_n, yhi_n = t_tan, main_t + 0.1
+                        web_notches_2d.append(sbox(n_s0, ylo_n, n_s1, yhi_n))
+                        web_notches_3d.append((n_s0, n_s1, ylo_n, yhi_n))
+                    cur = max(cur, t_s1 + tab_gap)
 
             if span_hi - cur >= 5.0:
                 segs.append(
@@ -708,18 +714,21 @@ def build_sheet_metal_enclosure(
 
     # --- Collect Cutouts for Base Tray & Top Cover ---
     mnt = ir.get("mounting", {})
-    base_hole_r = float(mnt.get("base_hole_diameter_mm", 2.8)) / 2.0
-    standoff_r = float(mnt.get("standoff_od_mm", 5.6)) / 2.0
+    mholes = contract.get("mounting_holes") or []
+    fspec = select_fastener_spec(mholes)
+    base_hole_r = float(mnt.get("base_hole_diameter_mm", fspec["clearance_bore_mm"])) / 2.0
+    standoff_r = float(mnt.get("standoff_od_mm", fspec["standoff_od_mm"])) / 2.0
     seat_gap = float(mnt.get("pcb_seat_gap_mm", 0.05))
+    pem_bore_r = round(min(base_hole_r - 0.24, float(fspec["pilot_bore_mm"]) / 2.0 + 0.04), 4)
 
     base_web_cutouts: list[dict[str, Any]] = []
-    standoff_solids: list[cq.Solid] = []
-    for mh in contract.get("mounting_holes", []):
+    lower_standoff_solids: list[cq.Solid] = []
+    upper_standoff_solids: list[cq.Solid] = []
+    for mh in mholes:
         hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
         base_web_cutouts.append({"id": mh["id"], "kind": "circle", "cx": hx, "cy": hy, "radius": base_hole_r})
-        st_outer = make_cylinder(hx, hy, -bot_clr + 0.02, -seat_gap, standoff_r)
-        st_bore = make_cylinder(hx, hy, -bot_clr - 0.5, 0.5, base_hole_r * 0.8)
-        standoff_solids.append(st_outer.cut(st_bore))
+        lower_standoff_solids.append(make_pem_standoff(hx, hy, -bot_clr + 0.03, -seat_gap, standoff_r, pem_bore_r))
+        upper_standoff_solids.append(make_pem_standoff(hx, hy, bt + seat_gap, cov_z_inner - 0.03, standoff_r, pem_bore_r))
 
     base_flange_cutouts: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
     cov_flange_cutouts: dict[str, list[dict[str, Any]]] = {"east": [], "west": [], "south": [], "north": []}
@@ -974,13 +983,35 @@ def build_sheet_metal_enclosure(
         if not merged_flag:
             merged_top.append(([pid], x0, x1, y0, y1))
 
+    min_web_sm = float(policy.get("min_web_thickness_mm", 1.5))
     top_exclusions: list[tuple[float, float, float, float]] = []
-    for pids, x0, x1, y0, y1 in merged_top:
-        cov_web_cutouts.append({"id": "+".join(pids), "kind": "rect", "x0": x0, "x1": x1, "y0": y0, "y1": y1})
-        top_exclusions.append((x0 - 2.5, x1 + 2.5, y0 - 2.5, y1 + 2.5))
+    # Add 4x coaxial top cover mounting screw holes (so top screws thread cleanly into upper PEM standoffs!)
+    for mh in mholes:
+        hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
+        cov_web_cutouts.append({"id": f"{mh['id']}_TOP", "kind": "circle", "cx": hx, "cy": hy, "radius": base_hole_r})
+        top_exclusions.append((hx - standoff_r - 2.0, hx + standoff_r + 2.0, hy - standoff_r - 2.0, hy + standoff_r + 2.0))
 
-    # Compute tight per-side outer bounds satisfying both PCB clearance (>= 0.8 mm) and SM-03 (>= 3.2 mm).
-    h2b_pad = min_h2b + 0.2
+    for pids, x0, x1, y0, y1 in merged_top:
+        # Preserve >= min_web_sm + 0.08 mm web between top rectangular openings and coaxial mounting screw holes
+        safe_gap = base_hole_r + min_web_sm + 0.08
+        for mh in mholes:
+            hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
+            if (y0 - safe_gap) < hy < (y1 + safe_gap):
+                if hx < x0 and x0 < hx + safe_gap:
+                    x0 = max(x0, hx + safe_gap)
+                if hx > x1 and x1 > hx - safe_gap:
+                    x1 = min(x1, hx - safe_gap)
+            if (x0 - safe_gap) < hx < (x1 + safe_gap):
+                if hy < y0 and y0 < hy + safe_gap:
+                    y0 = max(y0, hy + safe_gap)
+                if hy > y1 and y1 > hy - safe_gap:
+                    y1 = min(y1, hy - safe_gap)
+        if x1 - x0 >= 1.5 and y1 - y0 >= 1.5:
+            cov_web_cutouts.append({"id": "+".join(pids), "kind": "rect", "x0": x0, "x1": x1, "y0": y0, "y1": y1})
+            top_exclusions.append((x0 - 2.5, x1 + 2.5, y0 - 2.5, y1 + 2.5))
+
+    # Compute tight per-side outer bounds satisfying both PCB clearance (>= 0.8 mm) and SM-03 (>= 3.08 mm).
+    h2b_pad = min_h2b + 0.08
     min_edge_clr = 0.8
     out_x0 = -min_edge_clr - t
     out_x1 = bw + min_edge_clr + t
@@ -991,7 +1022,10 @@ def build_sheet_metal_enclosure(
     for wc in base_web_cutouts:
         all_web_cutouts_polys.append(Point(wc["cx"], wc["cy"]).buffer(wc["radius"], quad_segs=24))
     for wc in cov_web_cutouts:
-        all_web_cutouts_polys.append(sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"]))
+        if wc["kind"] == "circle":
+            all_web_cutouts_polys.append(Point(wc["cx"], wc["cy"]).buffer(wc["radius"], quad_segs=24))
+        else:
+            all_web_cutouts_polys.append(sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"]))
 
     for poly in all_web_cutouts_polys:
         bx0, by0, bx1, by1 = poly.bounds
@@ -1061,7 +1095,12 @@ def build_sheet_metal_enclosure(
 
     # Plan dynamic inset bezel tabs for any external port groups recessed > 1.0 mm inside the main wall.
     base_cutout_polys = [Point(wc["cx"], wc["cy"]).buffer(wc["radius"], quad_segs=24) for wc in base_web_cutouts]
-    cov_cutout_polys = [sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"]) for wc in cov_web_cutouts]
+    cov_cutout_polys = [
+        Point(wc["cx"], wc["cy"]).buffer(wc["radius"], quad_segs=24)
+        if wc["kind"] == "circle"
+        else sbox(wc["x0"], wc["y0"], wc["x1"], wc["y1"])
+        for wc in cov_web_cutouts
+    ]
     bezel_groups = plan_flush_bezel_groups(
         contract,
         ir,
@@ -1081,6 +1120,11 @@ def build_sheet_metal_enclosure(
     for grp in bezel_groups:
         side = grp["direction"]
         host_is_base = grp["side_mount"] == "bottom"
+        if not host_is_base:
+            side_intrs = cov_flange_interrupts.get(side) or []
+            intr_pids = {str(intr["port_id"]) for intr in side_intrs}
+            if any(pid in intr_pids for pid in grp["port_ids"]):
+                continue
         host_polys = base_cutout_polys if host_is_base else cov_cutout_polys
         host_tabs = base_inset_tabs if host_is_base else cov_inset_tabs
         sgn = float(grp["sign"])
@@ -1089,31 +1133,50 @@ def build_sheet_metal_enclosure(
         span_hi = (out_y1 - ossb - 0.2) if side in ("west", "east") else (out_x1 - ossb - 0.2)
         s0 = max(span_lo, float(grp["span"][0]))
         s1 = min(span_hi, float(grp["span"][1]))
+        if not host_is_base:
+            for intr in cov_flange_interrupts.get(side) or []:
+                g0, g1 = float(intr["gap_s0"]), float(intr["gap_s1"])
+                if s0 < g0 < s1:
+                    s1 = min(s1, g0)
+                elif s0 < g1 < s1:
+                    s0 = max(s0, g1)
         if s1 - s0 < 4.0:
             continue
 
-        # Nudge tab_out outward in 0.05 mm steps only if needed to preserve SM-03 (>= min_h2b + 0.05) on host web.
+        # First check if trimming tab ends inward (keeping >= 1.55 mm edge web past port_span) clears corner holes;
+        # then nudge tab_out outward in 0.05 mm steps only if needed to preserve SM-03 (>= min_h2b + 0.05) on host web.
+        p_s0_min = float(grp["port_span"][0]) - 1.55
+        p_s1_max = float(grp["port_span"][1]) + 1.55
         chosen_out: float | None = None
+        chosen_s0, chosen_s1 = s0, s1
         cand = float(grp["panel_coord"])
         for _ in range(30):
             if sgn * (cand - main_out) > 0.0:
                 break
             tan_c = cand - sgn * ossb
-            if side == "west":
-                bzone = sbox(tan_c - ba, s0, tan_c, s1)
-            elif side == "east":
-                bzone = sbox(tan_c, s0, tan_c + ba, s1)
-            elif side == "south":
-                bzone = sbox(s0, tan_c - ba, s1, tan_c)
-            else:
-                bzone = sbox(s0, tan_c, s1, tan_c + ba)
-            if all(p.distance(bzone) >= min_h2b + 0.05 for p in host_polys):
-                chosen_out = round(cand, 3)
+            # Try nominal [s0, s1], then trimmed [max(s0, p_s0_min), min(s1, p_s1_max)] to clear corner MH holes
+            for ts0, ts1 in ((s0, s1), (max(s0, p_s0_min), min(s1, p_s1_max))):
+                if ts1 - ts0 < 4.0:
+                    continue
+                if side == "west":
+                    bzone = sbox(tan_c - ba, ts0, tan_c, ts1)
+                elif side == "east":
+                    bzone = sbox(tan_c, ts0, tan_c + ba, ts1)
+                elif side == "south":
+                    bzone = sbox(ts0, tan_c - ba, ts1, tan_c)
+                else:
+                    bzone = sbox(ts0, tan_c, ts1, tan_c + ba)
+                if all(p.distance(bzone) >= min_h2b + 0.05 for p in host_polys):
+                    chosen_out = round(cand, 3)
+                    chosen_s0, chosen_s1 = ts0, ts1
+                    break
+            if chosen_out is not None:
                 break
             cand += sgn * 0.05
 
         if chosen_out is None:
             continue
+        s0, s1 = chosen_s0, chosen_s1
         host_tabs[side].append({"s0": round(s0, 3), "s1": round(s1, 3), "out_coord": chosen_out})
         bezel_records.append(
             {
@@ -1217,28 +1280,170 @@ def build_sheet_metal_enclosure(
         },
     }
 
+    # --- STANDARD MECHANICAL HARDWARE (8x TOP+BOTTOM SCREWS, 8x PEM STANDOFFS, 4x RUBBER FEET) ---
+    shank_r = round(min(pem_bore_r - 0.08, base_hole_r - 0.20), 4)
+    head_r = round(float(fspec["button_head_d_mm"]) / 2.0, 4)
+    head_h = float(fspec["button_head_h_mm"])
+    bot_screw_solids: list[cq.Solid] = []
+    top_screw_solids: list[cq.Solid] = []
+    bot_screw_len = 0.0
+    top_screw_len = 0.0
+    for mh in mholes:
+        hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
+        # Bottom screw pointing +Z upward through base into lower PEM standoff bore
+        z_seat_b = round(base_z_outer - 0.03, 4)
+        z_tip_b = round(min(-seat_gap - 0.50, z_seat_b + max(4.5, bot_clr * 0.72)), 4)
+        bot_screw_len = round(z_tip_b - z_seat_b, 1)
+        bot_screw_solids.append(
+            make_socket_button_screw(
+                hx, hy, z_seat_b, z_tip_b - z_seat_b, +1, head_r, head_h, shank_r, float(fspec["hex_af_mm"])
+            )
+        )
+        # Top screw pointing -Z downward through cover into upper PEM standoff bore
+        z_seat_t = round(cov_z_outer + 0.03, 4)
+        z_tip_t = round(max(bt + seat_gap + 0.50, z_seat_t - max(6.0, min(10.0, (cov_z_inner - bt) * 0.65))), 4)
+        top_screw_len = round(z_seat_t - z_tip_t, 1)
+        top_screw_solids.append(
+            make_socket_button_screw(
+                hx, hy, z_seat_t, z_seat_t - z_tip_t, -1, head_r, head_h, shank_r, float(fspec["hex_af_mm"])
+            )
+        )
+
+    # Rubber feet stand taller than bottom button screw heads so chassis rests softly on silicone feet!
+    sm_foot_h = round(max(1.2, head_h + 0.50), 2)
+    rubber_feet_shape, rubber_feet_meta = build_rubber_feet(
+        (out_x0 + ossb, out_x1 - ossb, out_y0 + ossb, out_y1 - ossb),
+        bottom_outer_z=base_z_outer,
+        mounting_holes=mholes,
+        foot_diameter_mm=7.0,
+        foot_height_mm=sm_foot_h,
+        screw_keepout_r_mm=max(head_r + 0.6, 3.2),
+    )
+
     vol_base = solid_volume_mm3(base_solid)
     vol_cover = solid_volume_mm3(cover_solid)
     solids_dict: dict[str, cq.Shape] = {
         "sheet_metal_base": base_solid,
         "sheet_metal_cover": cover_solid,
     }
-    if standoff_solids:
-        solids_dict["pem_standoffs"] = cq.Compound.makeCompound(standoff_solids)
+    if lower_standoff_solids:
+        solids_dict["pem_standoffs_lower"] = cq.Compound.makeCompound(lower_standoff_solids)
+    if upper_standoff_solids:
+        solids_dict["pem_standoffs_upper"] = cq.Compound.makeCompound(upper_standoff_solids)
+    if top_screw_solids:
+        solids_dict["fasteners_top"] = cq.Compound.makeCompound(top_screw_solids)
+    if bot_screw_solids:
+        solids_dict["fasteners_bottom"] = cq.Compound.makeCompound(bot_screw_solids)
+    solids_dict["rubber_feet"] = rubber_feet_shape
 
-    # --- EXPORTS (3D Folded STEP + 1:1 Laser Flat DXF & SVG + 3-View Engineering Drawing) ---
+    mass_base = round(vol_base / 1000.0 * density, 3)
+    mass_cover = round(vol_cover / 1000.0 * density, 3)
+    bom_items: list[dict[str, Any]] = [
+        {
+            "part_name": "sheet_metal_base",
+            "category": "enclosure",
+            "spec": f"Folded Base Tray ({mat_name}, t={t:.1f}mm, R_i={r_i:.1f}mm)",
+            "material": mat_name,
+            "quantity": 1,
+            "unit_mass_g": mass_base,
+            "total_mass_g": mass_base,
+        },
+        {
+            "part_name": "sheet_metal_cover",
+            "category": "enclosure",
+            "spec": f"Folded Top U-Cover ({mat_name}, t={t:.1f}mm, R_i={r_i:.1f}mm)",
+            "material": mat_name,
+            "quantity": 1,
+            "unit_mass_g": mass_cover,
+            "total_mass_g": mass_cover,
+        },
+    ]
+    if top_screw_solids:
+        m_ft = compute_shape_mass_g(solids_dict["fasteners_top"], DENSITY_SS304_G_CM3)
+        bom_items.append(
+            {
+                "part_name": "fasteners_top",
+                "category": "fastener",
+                "spec": f"ISO 7380 {fspec['nominal']}x{int(round(top_screw_len))} Hex Socket Button-Head Screw (Top)",
+                "material": "SS304 Stainless Steel",
+                "quantity": len(top_screw_solids),
+                "unit_mass_g": round(m_ft / len(top_screw_solids), 3),
+                "total_mass_g": m_ft,
+            }
+        )
+    if bot_screw_solids:
+        m_fb = compute_shape_mass_g(solids_dict["fasteners_bottom"], DENSITY_SS304_G_CM3)
+        bom_items.append(
+            {
+                "part_name": "fasteners_bottom",
+                "category": "fastener",
+                "spec": f"ISO 7380 {fspec['nominal']}x{int(round(bot_screw_len))} Hex Socket Button-Head Screw (Bottom)",
+                "material": "SS304 Stainless Steel",
+                "quantity": len(bot_screw_solids),
+                "unit_mass_g": round(m_fb / len(bot_screw_solids), 3),
+                "total_mass_g": m_fb,
+            }
+        )
+    if lower_standoff_solids:
+        m_sl = compute_shape_mass_g(solids_dict["pem_standoffs_lower"], DENSITY_BRASS_G_CM3)
+        bom_items.append(
+            {
+                "part_name": "pem_standoffs_lower",
+                "category": "standoff",
+                "spec": f"{fspec['nominal']}x{bot_clr:.1f} PEM / Brass Threaded Standoff (Lower)",
+                "material": "C36000 Brass / PEM",
+                "quantity": len(lower_standoff_solids),
+                "unit_mass_g": round(m_sl / len(lower_standoff_solids), 3),
+                "total_mass_g": m_sl,
+            }
+        )
+    if upper_standoff_solids:
+        m_su = compute_shape_mass_g(solids_dict["pem_standoffs_upper"], DENSITY_BRASS_G_CM3)
+        bom_items.append(
+            {
+                "part_name": "pem_standoffs_upper",
+                "category": "standoff",
+                "spec": f"{fspec['nominal']}x{cov_z_inner - bt:.1f} PEM / Brass Threaded Standoff (Upper)",
+                "material": "C36000 Brass / PEM",
+                "quantity": len(upper_standoff_solids),
+                "unit_mass_g": round(m_su / len(upper_standoff_solids), 3),
+                "total_mass_g": m_su,
+            }
+        )
+    m_rf = compute_shape_mass_g(rubber_feet_shape, DENSITY_RUBBER_FOOT_G_CM3)
+    bom_items.append(
+        {
+            "part_name": "rubber_feet",
+            "category": "rubber_foot",
+            "spec": f"Dia 7.0 x {sm_foot_h:.1f} mm Anti-Slip Adhesive Silicone Foot",
+            "material": "Silicone Elastomer (Shore 60A)",
+            "quantity": len(rubber_feet_meta),
+            "unit_mass_g": round(m_rf / len(rubber_feet_meta), 3),
+            "total_mass_g": m_rf,
+        }
+    )
+
+    hardware_meta = {
+        "fastener_nominal": fspec["nominal"],
+        "fasteners_top_count": len(top_screw_solids),
+        "fasteners_bottom_count": len(bot_screw_solids),
+        "standoffs_lower_count": len(lower_standoff_solids),
+        "standoffs_upper_count": len(upper_standoff_solids),
+        "rubber_feet_count": len(rubber_feet_meta),
+        "rubber_feet": rubber_feet_meta,
+    }
+
+    # --- EXPORTS (Named Multi-Body STEP + 1:1 Laser Flat DXF & SVG + 3-View Drawing + BOM) ---
     artifacts: dict[str, str] = {}
     flat_exports: dict[str, Any] = {}
     eng_drawing_meta: dict[str, Any] = {}
+    bom_report: dict[str, Any] = {}
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         artifacts["base_3d_step"] = str(export_step(base_solid, out / "sheet_metal_base_3d.step"))
         artifacts["cover_3d_step"] = str(export_step(cover_solid, out / "sheet_metal_cover_3d.step"))
-        all_parts = [base_solid, cover_solid, *standoff_solids]
-        artifacts["assembly_3d_step"] = str(
-            export_step(cq.Compound.makeCompound(all_parts), out / "sheet_metal_assembly.step")
-        )
+        artifacts["assembly_3d_step"] = str(export_named_assembly_step(solids_dict, out / "sheet_metal_assembly.step"))
         flat_exports["base"] = export_flat_pattern_dxf_svg(
             base_flat,
             out / "sheet_metal_base_flat.dxf",
@@ -1265,6 +1470,9 @@ def build_sheet_metal_enclosure(
         dfm_file = out / "dfm_report.json"
         dfm_file.write_text(json.dumps(dfm_combined, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         artifacts["dfm_report"] = str(dfm_file)
+        bom_file = out / "mechanical_bom.json"
+        bom_report = write_mechanical_bom(bom_file, contract, "sheet_metal", bom_items)
+        artifacts["mechanical_bom"] = str(bom_file)
 
     return {
         "process": "sheet_metal",
@@ -1278,6 +1486,7 @@ def build_sheet_metal_enclosure(
             "base_volume_mm3": round(vol_base, 2),
             "cover_volume_mm3": round(vol_cover, 2),
             "total_mass_g": round((vol_base + vol_cover) / 1000.0 * density, 2),
+            "total_assembly_mass_g": round(sum(it["total_mass_g"] for it in bom_items), 2),
             "base_bbox_mm": solid_bbox_mm(base_solid),
             "cover_bbox_mm": solid_bbox_mm(cover_solid),
             "thickness_mm": t,
@@ -1288,6 +1497,8 @@ def build_sheet_metal_enclosure(
             "vent_slots_count": vent_slots_built,
             "rf_windows": rf_records,
             "flush_bezel_tabs": bezel_records,
+            "hardware": hardware_meta,
+            "mechanical_bom": bom_report or {"items": bom_items},
             "engineering_drawing": eng_drawing_meta,
         },
         "ports": port_records,

@@ -35,6 +35,19 @@ from ..geometry import (
     solid_bbox_mm,
     solid_volume_mm3,
 )
+from ..hardware import (
+    DENSITY_PMMA_G_CM3,
+    DENSITY_RUBBER_FOOT_G_CM3,
+    DENSITY_SILICONE_PAD_G_CM3,
+    DENSITY_SS304_G_CM3,
+    build_rubber_feet,
+    build_thermal_pads,
+    compute_shape_mass_g,
+    export_named_assembly_step,
+    make_socket_button_screw,
+    select_fastener_spec,
+    write_mechanical_bom,
+)
 from ..ir import validate_ir
 
 
@@ -1226,30 +1239,164 @@ def build_cnc_enclosure(
         },
     }
 
-    # --- 5. EXPORTS (STEP AP214 + REAL HLR 2D DXF/SVG DRAWINGS) ---
+    # --- 4b. STANDARD MECHANICAL HARDWARE (SCREWS, SILICONE THERMAL PADS, RUBBER FEET) ---
+    mholes = contract.get("mounting_holes") or []
+    fspec = select_fastener_spec(mholes)
+    fastener_solids: list[cq.Solid] = []
+    screw_len_mm = 0.0
+    for mh in mholes:
+        hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
+        mh_r = float(mh.get("diameter_mm", 2.75)) / 2.0
+        shank_r = round(min(tap_r - 0.06, screw_r - 0.16, mh_r - 0.12), 4)
+        head_r = round(float(fspec["button_head_d_mm"]) / 2.0, 4)
+        head_h = float(fspec["button_head_h_mm"])
+        z_seat = round(fin_base_z + 0.03, 4)
+        z_tip = round(out_z0 + 1.35, 4)
+        shank_len = round(z_seat - z_tip, 4)
+        screw_len_mm = round(shank_len, 1)
+        fastener_solids.append(
+            make_socket_button_screw(
+                hx, hy, z_seat, shank_len, -1, head_r, head_h, shank_r, float(fspec["hex_af_mm"])
+            )
+        )
+
+    thermal_pads_shape, thermal_pads_meta = build_thermal_pads(
+        thermal_records,
+        inset_mm=0.40,
+        axial_gap_mm=0.02,
+        companion_step_path=(contract.get("source") or {}).get("companion_step_path"),
+    )
+    rubber_feet_shape, rubber_feet_meta = build_rubber_feet(
+        (out_x0 + r_out, out_x1 - r_out, out_y0 + r_out, out_y1 - r_out),
+        bottom_outer_z=out_z0,
+        mounting_holes=mholes,
+        foot_diameter_mm=7.0,
+        foot_height_mm=1.2,
+        screw_keepout_r_mm=max(bot_boss_r, 3.2),
+    )
+
+    # --- 5. EXPORTS (NAMED MULTI-BODY STEP AP214 + REAL HLR 2D DXF/SVG DRAWINGS + BOM) ---
     solids_dict: dict[str, cq.Shape] = {
         "cnc_top_armor": top_solid,
         "cnc_bottom_base": bot_solid,
     }
     if led_pipes_shape is not None:
         solids_dict["led_light_pipes"] = led_pipes_shape
+    if thermal_pads_shape is not None:
+        solids_dict["thermal_pads"] = thermal_pads_shape
+    if fastener_solids:
+        solids_dict["fasteners_top"] = (
+            fastener_solids[0] if len(fastener_solids) == 1 else cq.Compound.makeCompound(fastener_solids)
+        )
+    solids_dict["rubber_feet"] = rubber_feet_shape
+
+    density = float((ir.get("material") or {}).get("density_g_cm3", 2.70))
+    mat_name = str((ir.get("material") or {}).get("name", "AL 6061-T6"))
+    vol_top = solid_volume_mm3(top_solid)
+    vol_bot = solid_volume_mm3(bot_solid)
+    mass_top = round(vol_top / 1000.0 * density, 3)
+    mass_bot = round(vol_bot / 1000.0 * density, 3)
+
+    bom_items: list[dict[str, Any]] = [
+        {
+            "part_name": "cnc_top_armor",
+            "category": "enclosure",
+            "spec": f"CNC Milled Upper Thermal Armor ({'/'.join(s.upper() for s in machining_setups)})",
+            "material": mat_name,
+            "quantity": 1,
+            "unit_mass_g": mass_top,
+            "total_mass_g": mass_top,
+        },
+        {
+            "part_name": "cnc_bottom_base",
+            "category": "enclosure",
+            "spec": f"CNC Milled Lower Baseplate ({fspec['nominal']} Tapped Standoffs)",
+            "material": mat_name,
+            "quantity": 1,
+            "unit_mass_g": mass_bot,
+            "total_mass_g": mass_bot,
+        },
+    ]
+    if fastener_solids:
+        m_all = compute_shape_mass_g(solids_dict["fasteners_top"], DENSITY_SS304_G_CM3)
+        bom_items.append(
+            {
+                "part_name": "fasteners_top",
+                "category": "fastener",
+                "spec": f"ISO 7380 {fspec['nominal']}x{int(round(screw_len_mm))} Hex Socket Button-Head Screw",
+                "material": "SS304 Stainless Steel",
+                "quantity": len(fastener_solids),
+                "unit_mass_g": round(m_all / len(fastener_solids), 3),
+                "total_mass_g": m_all,
+            }
+        )
+    if thermal_pads_shape is not None and thermal_pads_meta:
+        m_tp = compute_shape_mass_g(thermal_pads_shape, DENSITY_SILICONE_PAD_G_CM3)
+        targets_str = ", ".join(p["target_id"] for p in thermal_pads_meta)
+        bom_items.append(
+            {
+                "part_name": "thermal_pads",
+                "category": "thermal_pad",
+                "spec": f"3.0 W/m·K Silicone Thermal Pad 0.5mm ({targets_str})",
+                "material": "Thermally Conductive Silicone Elastomer",
+                "quantity": len(thermal_pads_meta),
+                "unit_mass_g": round(m_tp / len(thermal_pads_meta), 3),
+                "total_mass_g": m_tp,
+            }
+        )
+    if led_pipes_shape is not None and led_pipe_records:
+        m_lp = compute_shape_mass_g(led_pipes_shape, DENSITY_PMMA_G_CM3)
+        lp_qty = max(1, len(led_pipes_shape.Solids()))
+        led_ch = len(led_pipe_records)
+        ch_tag = f" ({led_ch}-LED Bar)" if lp_qty == 1 and led_ch > 1 else ""
+        bom_items.append(
+            {
+                "part_name": "led_light_pipes",
+                "category": "light_pipe",
+                "spec": f"Optical LED Light Pipe{ch_tag} (0.15 mm Radial Fit)",
+                "material": "Optical PMMA / Polycarbonate",
+                "quantity": lp_qty,
+                "unit_mass_g": round(m_lp / lp_qty, 3),
+                "total_mass_g": m_lp,
+            }
+        )
+    m_rf = compute_shape_mass_g(rubber_feet_shape, DENSITY_RUBBER_FOOT_G_CM3)
+    bom_items.append(
+        {
+            "part_name": "rubber_feet",
+            "category": "rubber_foot",
+            "spec": "Dia 7.0 x 1.2 mm Anti-Slip Adhesive Silicone Foot",
+            "material": "Silicone Elastomer (Shore 60A)",
+            "quantity": len(rubber_feet_meta),
+            "unit_mass_g": round(m_rf / len(rubber_feet_meta), 3),
+            "total_mass_g": m_rf,
+        }
+    )
+
+    hardware_meta = {
+        "fastener_nominal": fspec["nominal"],
+        "fasteners_top_count": len(fastener_solids),
+        "fasteners_bottom_count": 0,
+        "thermal_pads_count": len(thermal_pads_meta),
+        "thermal_pads": thermal_pads_meta,
+        "rubber_feet_count": len(rubber_feet_meta),
+        "rubber_feet": rubber_feet_meta,
+        "led_light_pipes_count": len(led_pipe_records),
+    }
 
     artifacts: dict[str, str] = {}
     drawings_meta: dict[str, Any] = {}
     eng_drawing_meta: dict[str, Any] = {}
+    bom_report: dict[str, Any] = {}
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         artifacts["top_step"] = str(export_step(top_solid, out / "cnc_top_armor.step"))
         artifacts["bottom_step"] = str(export_step(bot_solid, out / "cnc_bottom_base.step"))
-        asm_parts = [top_solid, bot_solid]
         if led_pipes_shape is not None:
             artifacts["led_light_pipes_step"] = str(export_step(led_pipes_shape, out / "led_light_pipes.step"))
-            asm_parts.append(led_pipes_shape)
-        asm = cq.Compound.makeCompound(asm_parts)
-        artifacts["assembly_step"] = str(export_step(asm, out / "cnc_assembly.step"))
+        artifacts["assembly_step"] = str(export_named_assembly_step(solids_dict, out / "cnc_assembly.step"))
 
-        mat_name = str((ir.get("material") or {}).get("name", "AL 6061-T6"))
         thermal_note = ", ".join(
             f"{t['target_id']} BOSS Z={t['boss_bottom_z_mm']:.2f} (PAD GAP {t['designed_pad_gap_mm']:.2f})"
             for t in thermal_records
@@ -1274,7 +1421,7 @@ def build_cnc_enclosure(
             out / "cnc_bottom_base_drawing.svg",
             title=f"{ir['name']} — LOWER BASEPLATE",
             material=mat_name,
-            callouts=[f"ALL INTERNAL CORNERS R >= {drawing_min_r:.2f} mm", "4x M2.5 TAP PILOT DIA 2.1 mm"],
+            callouts=[f"ALL INTERNAL CORNERS R >= {drawing_min_r:.2f} mm", f"4x {fspec['nominal']} TAP PILOT DIA {2.0 * tap_r:.2f} mm"],
         )
         artifacts["top_drawing_dxf"] = drawings_meta["top"]["dxf_path"]
         artifacts["top_drawing_svg"] = drawings_meta["top"]["svg_path"]
@@ -1288,10 +1435,9 @@ def build_cnc_enclosure(
         dfm_file = out / "dfm_report.json"
         dfm_file.write_text(json.dumps(dfm_combined, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         artifacts["dfm_report"] = str(dfm_file)
-
-    density = float((ir.get("material") or {}).get("density_g_cm3", 2.70))
-    vol_top = solid_volume_mm3(top_solid)
-    vol_bot = solid_volume_mm3(bot_solid)
+        bom_file = out / "mechanical_bom.json"
+        bom_report = write_mechanical_bom(bom_file, contract, "cnc_3axis", bom_items)
+        artifacts["mechanical_bom"] = str(bom_file)
 
     return {
         "process": "cnc_3axis",
@@ -1300,6 +1446,7 @@ def build_cnc_enclosure(
             "top_volume_mm3": round(vol_top, 2),
             "bottom_volume_mm3": round(vol_bot, 2),
             "total_mass_g": round((vol_top + vol_bot) / 1000.0 * density, 2),
+            "total_assembly_mass_g": round(sum(it["total_mass_g"] for it in bom_items), 2),
             "top_bbox_mm": solid_bbox_mm(top_solid),
             "bottom_bbox_mm": solid_bbox_mm(bot_solid),
             "heatsink_fin_channels": fin_count,
@@ -1311,6 +1458,8 @@ def build_cnc_enclosure(
             "rf_windows": rf_records,
             "flush_bezel_pockets": bezel_records,
             "led_light_pipes": led_pipe_records,
+            "hardware": hardware_meta,
+            "mechanical_bom": bom_report or {"items": bom_items},
             "engineering_drawing": eng_drawing_meta,
         },
         "ports": port_records,

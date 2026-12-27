@@ -23,6 +23,7 @@ import cadquery as cq
 import ezdxf
 
 from .geometry import _extract_hlr_segments, _normalize_polylines, solid_bbox_mm
+from .hardware import is_hardware_part_name
 
 _PROCESS_DRAWING_META: dict[str, dict[str, Any]] = {
     "cnc_3axis": {
@@ -186,7 +187,7 @@ def export_engineering_drawing(
     """
     shell_solids = [
         shp for name, shp in solids.items()
-        if "light_pipe" not in name.lower()
+        if not is_hardware_part_name(name)
     ] or list(solids.values())
     asm = shell_solids[0] if len(shell_solids) == 1 else cq.Compound.makeCompound(shell_solids)
     bb = solid_bbox_mm(asm)

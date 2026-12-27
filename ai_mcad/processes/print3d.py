@@ -34,6 +34,19 @@ from ..geometry import (
     solid_bbox_mm,
     solid_volume_mm3,
 )
+from ..hardware import (
+    DENSITY_BRASS_G_CM3,
+    DENSITY_PMMA_G_CM3,
+    DENSITY_RUBBER_FOOT_G_CM3,
+    DENSITY_SS304_G_CM3,
+    build_rubber_feet,
+    compute_shape_mass_g,
+    export_named_assembly_step,
+    make_countersunk_hex_screw,
+    make_heat_set_insert,
+    select_fastener_spec,
+    write_mechanical_bom,
+)
 from ..ir import validate_ir
 
 
@@ -941,27 +954,162 @@ def build_print3d_enclosure(
         },
     }
 
-    # --- 6. EXPORTS ---
+    # --- 5b. STANDARD MECHANICAL HARDWARE (SCREWS, BRASS HEAT-SET INSERTS, SILICONE FEET) ---
+    mholes = contract.get("mounting_holes") or []
+    fspec = select_fastener_spec(mholes)
+    fastener_solids: list[cq.Solid] = []
+    insert_solids: list[cq.Solid] = []
+    screw_len_mm = 0.0
+    for mh in mholes:
+        hx, hy = float(mh["x_mm"]), float(mh["y_mm"])
+        mh_r = float(mh.get("diameter_mm", 2.75)) / 2.0
+        bore_z0 = max(out_z0 + 1.3, -seat_gap - insert_depth)
+        ins_z0 = round(bore_z0 + 0.15, 4)
+        ins_z1 = round(-seat_gap - 0.08, 4)
+        ins_r_out = round(insert_r - 0.04, 4)
+        ins_r_in = round(min(screw_r - 0.12, insert_r - 0.45, mh_r - 0.08), 4)
+        insert_solids.append(make_heat_set_insert(hx, hy, ins_z0, ins_z1, ins_r_out, ins_r_in))
+
+        shank_r = round(min(screw_r - 0.18, ins_r_in - 0.08, mh_r - 0.14), 4)
+        head_r = round(csink_r - 0.08, 4)
+        z_head_top = round(out_z1 + 0.06, 4)
+        z_tip = round(ins_z0 + 0.35, 4)
+        screw_len_mm = round(z_head_top - z_tip, 1)
+        fastener_solids.append(
+            make_countersunk_hex_screw(
+                hx, hy, z_head_top, z_tip, head_r, shank_r, float(fspec["hex_af_mm"])
+            )
+        )
+
+    rubber_feet_shape, rubber_feet_meta = build_rubber_feet(
+        (out_x0 + r_out, out_x1 - r_out, out_y0 + r_out, out_y1 - r_out),
+        bottom_outer_z=out_z0,
+        mounting_holes=mholes,
+        foot_diameter_mm=7.0,
+        foot_height_mm=1.2,
+        screw_keepout_r_mm=max(bot_boss_r, 3.2),
+    )
+
+    # --- 6. EXPORTS & MECHANICAL BOM ---
     solids_dict: dict[str, cq.Shape] = {
         "bottom_shell": bot_solid,
         "top_shell": top_solid,
     }
     if led_pipes_shape is not None:
         solids_dict["led_light_pipes"] = led_pipes_shape
+    if fastener_solids:
+        solids_dict["fasteners_top"] = (
+            fastener_solids[0] if len(fastener_solids) == 1 else cq.Compound.makeCompound(fastener_solids)
+        )
+    if insert_solids:
+        solids_dict["heat_set_inserts"] = (
+            insert_solids[0] if len(insert_solids) == 1 else cq.Compound.makeCompound(insert_solids)
+        )
+    solids_dict["rubber_feet"] = rubber_feet_shape
+
+    density = float((ir.get("material") or {}).get("density_g_cm3", 1.27))
+    mat_name = str((ir.get("material") or {}).get("name", "PETG-CF"))
+    vol_bot = solid_volume_mm3(bot_solid)
+    vol_top = solid_volume_mm3(top_solid)
+    mass_bot = round(vol_bot / 1000.0 * density, 3)
+    mass_top = round(vol_top / 1000.0 * density, 3)
+
+    bom_items: list[dict[str, Any]] = [
+        {
+            "part_name": "bottom_shell",
+            "category": "enclosure",
+            "spec": f"FDM Printed Lower Shell ({ir['name']})",
+            "material": mat_name,
+            "quantity": 1,
+            "unit_mass_g": mass_bot,
+            "total_mass_g": mass_bot,
+        },
+        {
+            "part_name": "top_shell",
+            "category": "enclosure",
+            "spec": f"FDM Printed Upper Shell ({ir['name']})",
+            "material": mat_name,
+            "quantity": 1,
+            "unit_mass_g": mass_top,
+            "total_mass_g": mass_top,
+        },
+    ]
+    if fastener_solids:
+        m_all = compute_shape_mass_g(solids_dict["fasteners_top"], DENSITY_SS304_G_CM3)
+        bom_items.append(
+            {
+                "part_name": "fasteners_top",
+                "category": "fastener",
+                "spec": f"ISO 10642 {fspec['nominal']}x{int(round(screw_len_mm))} Countersunk Hex Socket Screw",
+                "material": "SS304 Stainless Steel",
+                "quantity": len(fastener_solids),
+                "unit_mass_g": round(m_all / len(fastener_solids), 3),
+                "total_mass_g": m_all,
+            }
+        )
+    if insert_solids:
+        m_all = compute_shape_mass_g(solids_dict["heat_set_inserts"], DENSITY_BRASS_G_CM3)
+        bom_items.append(
+            {
+                "part_name": "heat_set_inserts",
+                "category": "insert",
+                "spec": f"{fspec['nominal']}x{insert_depth:.1f} Knurled Heat-Set Threaded Insert",
+                "material": "C36000 Brass",
+                "quantity": len(insert_solids),
+                "unit_mass_g": round(m_all / len(insert_solids), 3),
+                "total_mass_g": m_all,
+            }
+        )
+    if led_pipes_shape is not None and led_pipe_records:
+        m_lp = compute_shape_mass_g(led_pipes_shape, DENSITY_PMMA_G_CM3)
+        lp_qty = max(1, len(led_pipes_shape.Solids()))
+        led_ch = len(led_pipe_records)
+        ch_tag = f" ({led_ch}-LED Bar)" if lp_qty == 1 and led_ch > 1 else ""
+        bom_items.append(
+            {
+                "part_name": "led_light_pipes",
+                "category": "light_pipe",
+                "spec": f"Optical LED Light Pipe{ch_tag} (0.15 mm Radial Fit)",
+                "material": "Optical PMMA / Polycarbonate",
+                "quantity": lp_qty,
+                "unit_mass_g": round(m_lp / lp_qty, 3),
+                "total_mass_g": m_lp,
+            }
+        )
+    m_rf = compute_shape_mass_g(rubber_feet_shape, DENSITY_RUBBER_FOOT_G_CM3)
+    bom_items.append(
+        {
+            "part_name": "rubber_feet",
+            "category": "rubber_foot",
+            "spec": "Dia 7.0 x 1.2 mm Anti-Slip Adhesive Silicone Foot",
+            "material": "Silicone Elastomer (Shore 60A)",
+            "quantity": len(rubber_feet_meta),
+            "unit_mass_g": round(m_rf / len(rubber_feet_meta), 3),
+            "total_mass_g": m_rf,
+        }
+    )
+
+    hardware_meta = {
+        "fastener_nominal": fspec["nominal"],
+        "fasteners_top_count": len(fastener_solids),
+        "fasteners_bottom_count": 0,
+        "heat_set_inserts_count": len(insert_solids),
+        "rubber_feet_count": len(rubber_feet_meta),
+        "rubber_feet": rubber_feet_meta,
+        "led_light_pipes_count": len(led_pipe_records),
+    }
 
     artifacts: dict[str, str] = {}
     drawing_meta: dict[str, Any] = {}
+    bom_report: dict[str, Any] = {}
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         artifacts["bottom_step"] = str(export_step(bot_solid, out / "bottom_shell.step"))
         artifacts["top_step"] = str(export_step(top_solid, out / "top_shell.step"))
-        asm_parts = [bot_solid, top_solid]
         if led_pipes_shape is not None:
             artifacts["led_light_pipes_step"] = str(export_step(led_pipes_shape, out / "led_light_pipes.step"))
-            asm_parts.append(led_pipes_shape)
-        asm = cq.Compound.makeCompound(asm_parts)
-        artifacts["assembly_step"] = str(export_step(asm, out / "enclosure_3dprint_assembly.step"))
+        artifacts["assembly_step"] = str(export_named_assembly_step(solids_dict, out / "enclosure_3dprint_assembly.step"))
         artifacts["bottom_stl"] = str(export_stl(bot_solid, out / "bottom_shell.stl"))
         artifacts["top_stl"] = str(export_stl(top_solid, out / "top_shell.stl"))
         artifacts["assembly_3mf"] = str(
@@ -970,13 +1118,12 @@ def build_print3d_enclosure(
         dfm_file = out / "dfm_report.json"
         dfm_file.write_text(json.dumps(dfm_combined, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         artifacts["dfm_report"] = str(dfm_file)
+        bom_file = out / "mechanical_bom.json"
+        bom_report = write_mechanical_bom(bom_file, contract, ir["process"], bom_items)
+        artifacts["mechanical_bom"] = str(bom_file)
         drawing_meta = export_engineering_drawing(solids_dict, contract, dfm_combined, ir["process"], out)
         artifacts["engineering_drawing_svg"] = drawing_meta["svg_path"]
         artifacts["engineering_drawing_dxf"] = drawing_meta["dxf_path"]
-
-    density = float((ir.get("material") or {}).get("density_g_cm3", 1.27))
-    vol_bot = solid_volume_mm3(bot_solid)
-    vol_top = solid_volume_mm3(top_solid)
 
     return {
         "process": ir["process"],
@@ -985,12 +1132,15 @@ def build_print3d_enclosure(
             "bottom_volume_mm3": round(vol_bot, 2),
             "top_volume_mm3": round(vol_top, 2),
             "total_mass_g": round((vol_bot + vol_top) / 1000.0 * density, 2),
+            "total_assembly_mass_g": round(sum(it["total_mass_g"] for it in bom_items), 2),
             "bottom_bbox_mm": solid_bbox_mm(bot_solid),
             "top_bbox_mm": solid_bbox_mm(top_solid),
             "vent_slots_count": vent_slots_built,
             "ports_processed": len(port_records),
             "flush_bezel_pockets": bezel_records,
             "led_light_pipes": led_pipe_records,
+            "hardware": hardware_meta,
+            "mechanical_bom": bom_report or {"items": bom_items},
             "engineering_drawing": drawing_meta,
         },
         "ports": port_records,
