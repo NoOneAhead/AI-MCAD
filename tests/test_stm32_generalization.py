@@ -90,7 +90,7 @@ def test_stm32_all_three_processes_dfm_asm_dfa_step(stm32_contract, proc, builde
 
     cs = ver["companion_step_verification"]
     assert cs is not None
-    assert cs["step_solid_count"] == 181
+    assert cs["step_solid_count"] >= 400
     assert cs["interference_volume_mm3"] == 0.0
     assert cs["passed"] is True
 

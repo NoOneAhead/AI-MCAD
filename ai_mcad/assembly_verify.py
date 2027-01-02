@@ -12,6 +12,7 @@ Verifies true B-Rep mechanical compatibility between an enclosure assembly and a
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 import math
 import re
@@ -1101,6 +1102,13 @@ def _verify_hardware_parts_present(
     }
 
 
+@lru_cache(maxsize=4)
+def _load_companion_step_solids(step_path_str: str, mtime_ns: int, size_bytes: int) -> tuple[cq.Solid, ...]:
+    """Load and cache immutable companion vendor/AI-EDA STEP solids keyed by resolved path, mtime, and size."""
+    step_shape = cq.importers.importStep(step_path_str)
+    return tuple(step_shape.solids().vals())
+
+
 def verify_assembly(
     contract: dict[str, Any],
     enclosure_solids: dict[str, cq.Shape],
@@ -1153,8 +1161,9 @@ def verify_assembly(
     companion_check: dict[str, Any] | None = None
     step_path_str = str(companion_step_path) if companion_step_path else (contract.get("source") or {}).get("companion_step_path")
     if step_path_str and Path(step_path_str).exists():
-        step_shape = cq.importers.importStep(str(step_path_str))
-        step_solids = step_shape.solids().vals()
+        sp_res = Path(step_path_str).resolve()
+        st_stat = sp_res.stat()
+        step_solids = _load_companion_step_solids(str(sp_res), st_stat.st_mtime_ns, st_stat.st_size)
         step_interference = 0.0
         step_hits = 0
         for enc_name, enc_shape in enclosure_solids.items():
